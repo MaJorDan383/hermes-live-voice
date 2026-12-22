@@ -21,6 +21,7 @@ import {
   type HermesLiveProtocolVersion,
 } from "../../domain/protocol/version.js";
 import type { TaskExecutionMode, TaskRecord } from "../../domain/tasks/index.js";
+import { HermesRequestError } from "../../adapters/outbound/hermes/hermes-runs.client.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
 import type { HermesRunsPort, HermesSessionSummary } from "./ports/hermes-runs.port.js";
@@ -62,6 +63,9 @@ const MAX_PROVIDER_TOOL_RESPONSE_BYTES = 256_000;
 const MAX_CACHED_PROVIDER_TOOL_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_PUBLIC_TASKS = 100;
 const MAX_TOOL_RESOURCE_KEYS = 8;
+const MAX_MAIN_CHAT_WAIT_MS = 120_000;
+const HERMES_WEB_TOOLS_PORT = Number(process.env.HERMES_LIVE_WEB_TOOLS_PORT || 1917);
+const MAX_WEB_TOOL_WAIT_MS = 28_000;
 
 export interface LiveGatewaySessionDeps {
   config: AppConfig;
@@ -120,6 +124,12 @@ export class LiveGatewaySession {
   private activeProviderToolOperations = 0;
   private pendingProviderToolCalls = 0;
   private cachedProviderToolResponseBytes = 0;
+  private clientFeatures = new Set<string>();
+  private readonly pendingMainChat = new Map<
+    string,
+    { resolve: (value: Record<string, unknown>) => void; timer: NodeJS.Timeout }
+  >();
+  private mainChatSeq = 0;
 
   constructor(
     private readonly client: ClientConnectionPort,
@@ -166,6 +176,7 @@ export class LiveGatewaySession {
     let unsubscribe: (() => void) | undefined;
     try {
       this.protocolVersion = message.protocolVersion;
+      this.clientFeatures = new Set<string>(message.features ?? []);
       this.profileId = this.deps.config.server.trustClientIdentity
         ? message.profileId ?? this.deps.config.server.defaultProfileId
         : this.deps.config.server.defaultProfileId;
@@ -558,6 +569,25 @@ export class LiveGatewaySession {
         this.send(projectTaskLifecycle(task, message.id));
         return;
       }
+      case "main_chat.result": {
+        const pending = this.pendingMainChat.get(message.id);
+        if (!pending) return;
+        this.pendingMainChat.delete(message.id);
+        clearTimeout(pending.timer);
+        if (message.ok) {
+          pending.resolve({
+            ok: true,
+            session_id: this.conversation.sessionId,
+            message: typeof message.content === "string" ? message.content : "",
+          });
+        } else {
+          pending.resolve({
+            ok: false,
+            error: message.error || "The chat window could not send that message.",
+          });
+        }
+        return;
+      }
       case "task.notification.ack": {
         const current = await this.runTaskOperation(
           () => this.deps.taskSupervisor.get(this.ownerId!, message.taskId),
@@ -631,6 +661,8 @@ export class LiveGatewaySession {
       "list_background_tasks",
       "get_background_task",
       "stop_background_task",
+      "web_search",
+      "web_fetch",
     ];
     if (this.protocolVersion >= 4 && this.deps.taskSupervisor.followUp) {
       tools.push("follow_up_background_task");
@@ -660,21 +692,44 @@ export class LiveGatewaySession {
           return Promise.resolve({ ok: false, error: "This Hermes installation cannot continue saved conversations." });
         }
         return this.serializeConversationOperation(async () => {
-          const result = await chatSession.call(this.deps.hermes, this.conversation.sessionId!, message, {
-            signal: this.abort.signal,
-            sessionKey: this.sessionKey!,
-          });
-          this.conversation = {
-            ...this.conversation,
-            sessionId: result.sessionId,
-            lastActiveAt: Date.now(),
-          } as PublicConversation;
-          return {
-            ok: true,
-            session_id: result.sessionId,
-            message: result.content,
-            ...(result.usage ? { usage: result.usage } : {}),
-          };
+          const sessionId = this.conversation.sessionId!;
+          try {
+            const result = await chatSession.call(this.deps.hermes, sessionId, message, {
+              signal: this.abort.signal,
+              sessionKey: this.sessionKey!,
+            });
+            this.conversation = {
+              ...this.conversation,
+              sessionId: result.sessionId,
+              lastActiveAt: Date.now(),
+            } as PublicConversation;
+            return {
+              ok: true,
+              session_id: result.sessionId,
+              message: result.content,
+              ...(result.usage ? { usage: result.usage } : {}),
+            };
+          } catch (error) {
+            // Hermes 1.0.8+ refuses API /chat turns on desktop-owned chats (source
+            // "gui"/"local") with 409 permission_denied. When the connected client
+            // opted into main_chat_relay (the Hermes Desktop plugin), let it submit
+            // the prompt through the desktop's own operator connection instead.
+            if (
+              !(error instanceof HermesRequestError) ||
+              error.status !== 409 ||
+              error.errorCode !== "permission_denied"
+            ) {
+              throw error;
+            }
+            if (!this.clientFeatures.has("main_chat_relay")) {
+              return {
+                ok: false,
+                error:
+                  "The open desktop chat cannot be driven from the voice service, and this Live Voice client is out of date. Reopen Hermes Desktop so its plugin can relay the request into the chat.",
+              };
+            }
+            return await this.requestClientMainChat(sessionId, message);
+          }
         });
       }
       case "start_background_task": {
@@ -790,6 +845,25 @@ export class LiveGatewaySession {
           status: projectTaskSnapshot(task).state,
         }));
       }
+      case "web_search": {
+        const query = stringArg(call, "query");
+        if (!query) throw new Error("web_search requires query.");
+        validateText(query, 500, "Web search query");
+        const rawLimit = call.args.limit;
+        const limit = Number.isInteger(rawLimit) ? Math.max(1, Math.min(6, rawLimit as number)) : 4;
+        return this.callHermesWebTools("/search", { query, limit });
+      }
+      case "web_fetch": {
+        const url = stringArg(call, "url");
+        if (!url) throw new Error("web_fetch requires url.");
+        validateText(url, 2_000, "Web fetch url");
+        if (!/^https?:\/\//iu.test(url)) throw new Error("web_fetch requires a public http(s) URL.");
+        const rawChars = call.args.char_limit;
+        const charLimit = Number.isInteger(rawChars)
+          ? Math.max(400, Math.min(4_000, rawChars as number))
+          : 2_500;
+        return this.callHermesWebTools("/fetch", { url, charLimit });
+      }
       case "pause_voice_input": {
         if (this.protocolVersion < 6) {
           return Promise.resolve({
@@ -808,6 +882,46 @@ export class LiveGatewaySession {
       default:
         return Promise.resolve({ ok: false, error: `Unknown hermes-live tool: ${call.name}` });
     }
+  }
+
+  private async callHermesWebTools(path: string, payload: Record<string, unknown>) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${HERMES_WEB_TOOLS_PORT}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(MAX_WEB_TOOL_WAIT_MS),
+      });
+      const data = await response.json().catch(() => undefined);
+      if (!response.ok || !data || typeof data !== "object") {
+        return { ok: false, error: "The web lookup service returned an error." };
+      }
+      return data as Record<string, unknown>;
+    } catch (error) {
+      return { ok: false, error: "The web lookup service is unavailable right now." };
+    }
+  }
+
+  private requestClientMainChat(sessionId: string, message: string): Promise<Record<string, unknown>> {
+    return new Promise((resolve) => {
+      const id = `mainchat_${++this.mainChatSeq}_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const timer = setTimeout(() => {
+        this.pendingMainChat.delete(id);
+        resolve({
+          ok: false,
+          error: "The open chat window did not answer in time. The request may still finish in the chat.",
+        });
+      }, MAX_MAIN_CHAT_WAIT_MS);
+      timer.unref?.();
+      this.pendingMainChat.set(id, { resolve, timer });
+      try {
+        this.send({ type: "main_chat.submit", id, sessionId, text: message });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingMainChat.delete(id);
+        resolve({ ok: false, error: errorToMessage(error) });
+      }
+    });
   }
 
   private enqueueProviderToolCall(call: LiveToolCall): void {
@@ -1435,6 +1549,11 @@ export class LiveGatewaySession {
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
     this.providerToolOperations.length = 0;
+    for (const [id, pending] of [...this.pendingMainChat]) {
+      clearTimeout(pending.timer);
+      this.pendingMainChat.delete(id);
+      pending.resolve({ ok: false, error: "The voice session closed before the chat answered." });
+    }
     this.abort.abort(new Error("Voice session detached."));
 
     const operations: Promise<unknown>[] = [];
@@ -1641,7 +1760,19 @@ function notificationDigest(records: TaskRecord[]): string {
   const completed = records.filter((record) => record.status === "completed").length;
   const attention = records.length - completed;
   if (records.length === 1 && completed === 1) {
-    return "Your background task is finished. The result is ready in the task inbox.";
+    // Speak the actual result for a single finished task instead of pointing at the inbox.
+    const record = records[0]!;
+    const title =
+      typeof record.title === "string" && record.title.trim()
+        ? record.title.trim().slice(0, 60)
+        : "background task";
+    const rawOutput =
+      typeof record.output === "string" ? record.output.replace(/\s+/gu, " ").trim() : "";
+    if (rawOutput) {
+      const excerpt = rawOutput.slice(0, 280);
+      return `Your background task "${title}" is finished. Result: ${excerpt}${rawOutput.length > 280 ? "…" : ""}`;
+    }
+    return `Your background task "${title}" is finished. The result is ready in the task inbox.`;
   }
   if (records.length === 1) {
     return "A background task needs your attention. Open the task inbox for the exact status.";

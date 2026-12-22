@@ -397,6 +397,19 @@ const LogMessageSchema = z
   })
   .strict();
 
+// Ask the connected client (Hermes Desktop's Live Voice plugin) to submit one
+// prompt through its own operator connection to the focused desktop chat and
+// return the final assistant text. Used when the Hermes API refuses an API turn
+// on a desktop-owned session (source "gui"/"local" -> 409 permission_denied).
+const MainChatSubmitMessageSchema = z
+  .object({
+    type: z.literal("main_chat.submit"),
+    id: RequestIdSchema,
+    sessionId: PublicIdSchema,
+    text: z.string().min(1).max(100_000),
+  })
+  .strict();
+
 export const ServerMessageSchema = z.union([
   SessionReadyMessageSchema,
   SessionErrorMessageSchema,
@@ -419,6 +432,7 @@ export const ServerMessageSchema = z.union([
   TaskUnknownMessageSchema,
   TaskNotificationMessageSchema,
   LogMessageSchema,
+  MainChatSubmitMessageSchema,
 ]);
 
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;

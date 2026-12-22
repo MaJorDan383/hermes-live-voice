@@ -119,11 +119,44 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   {
     name: "pause_voice_input",
     description:
-      "Pause microphone listening only when the user explicitly asks to pause, mute, or stop listening. This keeps Live Voice connected and leaves every background task running; the user resumes from the client control.",
+      "Pause microphone listening only when the user explicitly asks to pause, mute, or stop listening. This keeps Live Voice connected and leaves every background task running; the user resumes from the visible microphone control. It is not for silence or interruptions.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
       properties: {},
+    },
+  },
+  {
+    name: "web_search",
+    description:
+      "Look up current facts on the internet yourself (prices, news, weather, sports, quick definitions). Use this instead of creating a background task or continuing the chat when the user only needs information retrieved.",
+    parametersJsonSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", description: "The search query." },
+        limit: { type: "integer", minimum: 1, maximum: 6, description: "How many results to return (default 4)." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "web_fetch",
+    description:
+      "Read one web page's main text (usually after web_search) to retrieve a specific fact and answer directly.",
+    parametersJsonSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        url: { type: "string", description: "Public http(s) page URL from a search result." },
+        char_limit: {
+          type: "integer",
+          minimum: 400,
+          maximum: 4000,
+          description: "Maximum characters to return (default 2500).",
+        },
+      },
+      required: ["url"],
     },
   },
 ] as const satisfies ReadonlyArray<{
@@ -146,13 +179,17 @@ export const OPENAI_HERMES_LIVE_TOOLS = HERMES_LIVE_TOOL_DEFINITIONS.map((tool) 
 }));
 
 const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
-  continue_hermes_conversation: "Continue the selected saved Hermes chat for one short turn.",
-  start_background_task: "Start durable Hermes work while the user keeps talking or disconnects.",
+  continue_hermes_conversation:
+    "Send the user's request to the selected Hermes chat (main chat window); use for everything except tiny background jobs or quick web lookups.",
+  start_background_task:
+    "Only for an explicitly requested background task or a small, easy, short self-contained job; runs while the user keeps talking.",
   list_background_tasks: "List active and recent tasks with their exact ids.",
   get_background_task: "Get one task's exact status or retained result.",
   follow_up_background_task: "Start new durable work from one finished task.",
   stop_background_task: "Request cancellation of one exact task.",
   pause_voice_input: "Pause microphone input without stopping tasks or disconnecting.",
+  web_search: "Search the web yourself for current facts, prices, news, weather, or quick definitions.",
+  web_fetch: "Read a web page's text from a search result to answer a lookup.",
 };
 
 export function selectHermesLiveToolDeclarations(names?: readonly LiveToolName[]) {

@@ -210,7 +210,16 @@ export class HermesClient implements HermesRunsPort {
     }
     return {
       sessionId: response.session_id,
-      messages: response.data.map((value) => parseHermesSessionMessage(value)),
+      // Hermes also stores internal non-conversation rows (e.g. role
+      // "session_meta" added after an api_server chat turn); skip them so
+      // resuming a chat that has been used by a voice turn still works.
+      messages: response.data
+        .filter(
+          (value) =>
+            isRecord(value) &&
+            ["system", "user", "assistant", "tool"].includes(String(value.role)),
+        )
+        .map((value) => parseHermesSessionMessage(value)),
     };
   }
 
@@ -226,12 +235,33 @@ export class HermesClient implements HermesRunsPort {
     if (options.instructions !== undefined) {
       body.instructions = boundedSafeText(options.instructions, 100_000, "Hermes session instructions", true);
     }
-    const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/chat`, {
+    const requestInit = {
       method: "POST",
       body: JSON.stringify(body),
       headers: this.sessionHeaders(options.sessionKey),
       ...signalInit(options.signal),
-    }, this.chatTimeoutMs);
+    };
+    let response: unknown;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        response = await this.requestJson<unknown>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/chat`,
+          requestInit,
+          this.chatTimeoutMs,
+        );
+        break;
+      } catch (error) {
+        // Hermes answers 409 session_busy / session_active_turn while the bound
+        // chat finishes another turn; wait it out instead of failing the voice
+        // tool call. Other 409s (e.g. permission_denied) still fail immediately.
+        const retryableConflict =
+          error instanceof HermesRequestError
+          && error.status === 409
+          && (error.errorCode === "session_active_turn" || error.errorCode === "session_busy");
+        if (!retryableConflict || attempt >= 14) throw error;
+        await abortableDelay(1000, options.signal);
+      }
+    }
     if (
       !isRecord(response)
       || response.object !== "hermes.session.chat.completion"
@@ -682,6 +712,32 @@ function parseHermesSessionSummary(value: unknown, expectedId?: string): HermesS
     summary.parentSessionId = value.parent_session_id;
   }
   return summary;
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abortError = () =>
+      signal?.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error("Aborted"), { name: "AbortError" });
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function parseHermesSessionMessage(value: unknown): HermesSessionMessage {

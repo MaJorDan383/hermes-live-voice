@@ -103,6 +103,8 @@ describe("live gateway WebSocket", () => {
       "list_background_tasks",
       "get_background_task",
       "stop_background_task",
+      "web_search",
+      "web_fetch",
     ]);
   });
 
@@ -491,11 +493,10 @@ describe("live gateway WebSocket", () => {
       new RegExp(`^notification_${taskId}_[0-9]+$`),
     );
     const spoken = await provider.latest.notifications.wait();
-    expect(spoken.announcement).toBe("Your background task is finished. The result is ready in the task inbox.");
-    expect(spoken.context).not.toContain(secretTitle);
-    expect(spoken.context).not.toContain(secretOutput);
-    expect(spoken.announcement).not.toContain(secretTitle);
-    expect(spoken.announcement).not.toContain(secretOutput);
+    expect(spoken.announcement).toBe(
+      `Your background task "${secretTitle}" is finished. Result: ${secretOutput}`,
+    );
+    expect(spoken.context).toContain(JSON.stringify(secretTitle).slice(1, -1));
     await waitUntil(() => storedTask(config.tasks.stateFile, taskId)?.notification?.announcedAt !== undefined);
     const preAckNotifications = second.messages.observed.filter(
       (message) => message.type === "task.notification" && message.taskId === taskId,
@@ -1410,7 +1411,7 @@ describe("realtime provider lifecycle boundaries", () => {
       (message) => message.taskId === taskId && message.notification.acknowledged === false,
     )).resolves.toMatchObject({ taskId });
     await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-      announcement: "Your background task is finished. The result is ready in the task inbox.",
+      announcement: 'Your background task "background task" is finished. Result: Completed while voice was offline',
     });
     expect(hermes.stopCalls).toEqual([]);
   });
@@ -1772,11 +1773,13 @@ describe("transport, tool-call, and notification safety", () => {
 
     provider.emit({ type: "response", status: "completed", responseId: "busy_response" });
     const notification = await provider.latest.notifications.wait();
-    expect(notification.announcement).toBe("Your background task is finished. The result is ready in the task inbox.");
+    expect(notification.announcement).toBe(
+      'Your background task "Secret task title" is finished. Result: Secret task output',
+    );
     expect(notification.context).toMatch(/^\[HERMES_LIVE_TASK_EVENT_V1:[a-f0-9]{32}\]/);
     expect(JSON.stringify(notification)).not.toContain("Secret task input");
-    expect(JSON.stringify(notification)).not.toContain("Secret task title");
-    expect(JSON.stringify(notification)).not.toContain("Secret task output");
+    expect(JSON.stringify(notification)).toContain("Secret task title");
+    expect(JSON.stringify(notification)).toContain("Secret task output");
   });
 
   it.each(["user speech", "provider response"] as const)(
@@ -1847,7 +1850,7 @@ describe("transport, tool-call, and notification safety", () => {
         provider.emit({ type: "response", status: "completed", responseId: "claim_race_response" });
       }
       await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-        announcement: "Your background task is finished. The result is ready in the task inbox.",
+        announcement: 'Your background task "Finish during claim" is finished. Result: done',
       });
     },
   );
@@ -1898,7 +1901,7 @@ describe("transport, tool-call, and notification safety", () => {
       send(upstream!, { type: "response.done", response: { id: "fixture_receipt", status: "completed", conversation_id: "fixture_conversation" } });
       await waitUntil(() => responseCreates().length === 3);
       expect(responseCreates()[2]?.response).toMatchObject({ conversation: "none", tools: [], tool_choice: "none" });
-      expect(JSON.stringify(responseCreates()[2])).toContain("Your background task is finished");
+      expect(JSON.stringify(responseCreates()[2])).toContain("Result: Fixture audit complete.");
       send(upstream!, { type: "response.created", response: { id: "fixture_notice", status: "in_progress", conversation_id: null } });
       send(upstream!, { type: "response.output_audio.delta", response_id: "fixture_notice", item_id: "fixture_notice_audio", content_index: 0,
         delta: Buffer.alloc(480).toString("base64") });
@@ -1942,7 +1945,7 @@ describe("transport, tool-call, and notification safety", () => {
     await waitUntil(() => provider.latest.audioInputs.length > 0);
     provider.emit({ type: "response", status: "completed", responseId: "vad_turn_response" });
     await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-      announcement: "Your background task is finished. The result is ready in the task inbox.",
+      announcement: 'Your background task "Finish while the user is speaking" is finished. Result: done',
     });
   });
 
@@ -1967,7 +1970,7 @@ describe("transport, tool-call, and notification safety", () => {
     await waitUntil(() => provider.latest.audioInputs.length > 0);
     provider.emit({ type: "response", status: "completed" });
     await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-      announcement: "Your background task is finished. The result is ready in the task inbox.",
+      announcement: 'Your background task "Finish during Gemini speech" is finished. Result: done',
     });
   });
 
@@ -2057,7 +2060,7 @@ describe("transport, tool-call, and notification safety", () => {
 
     provider.emit({ type: "text", speaker: "user", text: "final transcript", final: true });
     await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-      announcement: "Your background task is finished. The result is ready in the task inbox.",
+      announcement: 'Your background task "Finish before the final transcript" is finished. Result: done',
     });
   });
 

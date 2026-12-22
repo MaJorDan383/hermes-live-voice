@@ -76,6 +76,7 @@ var KNOWN_SERVER_MESSAGE_TYPES = /* @__PURE__ */ new Set([
   "transcript.delta",
   "input.speech_started",
   "input.pause_requested",
+  "main_chat.submit",
   "response.started",
   "response.completed",
   "response.cancelled",
@@ -268,7 +269,8 @@ var HermesLiveClient = class {
             protocolVersion: HERMES_LIVE_PROTOCOL_VERSION,
             ...this.profileId ? { profileId: this.profileId } : {},
             ...this.userLabel ? { userLabel: this.userLabel } : {},
-            conversation
+            conversation,
+            features: ["main_chat_relay"]
           });
         } catch (error) {
           failStartup(error, "session_start_send_failed");
@@ -1434,6 +1436,12 @@ function validateServerMessage(value) {
       requireOnlyKeys(message, ["type", "reason"]);
       requireEnum(message, "reason", ["voice_command"]);
       break;
+    case "main_chat.submit":
+      requireOnlyKeys(message, ["type", "id", "sessionId", "text"]);
+      requireOpaqueId(message, "id", 128);
+      requireOpaqueId(message, "sessionId");
+      requireBoundedString(message, "text", 1e5);
+      break;
     case "response.started":
     case "response.completed":
     case "response.cancelled":
@@ -2501,6 +2509,85 @@ var VoiceController = class {
   notify(tone, text) {
     this.update({ notice: text ? { tone, text } : null });
   }
+  // Hermes 1.0.8+ refuses API /chat turns on desktop-owned chats (409 permission_denied).
+  // The voice gateway then asks this desktop plugin (main_chat.submit) to submit the
+  // spoken prompt through the host's own operator connection (host.request prompt.submit)
+  // so the turn runs in the focused chat window, then reports the final assistant text.
+  async handleMainChatSubmit(message) {
+    const reply = (payload) => {
+      try {
+        this.client.sendMessage({ type: "main_chat.result", id: message.id, ...payload });
+      } catch (error) {
+        this.notify("warning", errorText(error, "Live Voice could not answer the main-chat relay."));
+      }
+    };
+    const sessionId = message.sessionId;
+    const text = String(message.text ?? "").trim();
+    if (host.state.focusedStoredSessionId.get() !== sessionId) {
+      reply({ ok: false, error: "That chat is no longer the focused conversation." });
+      return;
+    }
+    if (!text || text.length > 1e5) {
+      reply({ ok: false, error: "The voice request was empty or too long for the chat." });
+      return;
+    }
+    try {
+      const outcome = await new Promise((resolve) => {
+        let settled = false;
+        let dispose = null;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (typeof dispose === "function") {
+            try {
+              dispose();
+            } catch {
+            }
+          }
+          resolve(value);
+        };
+        const timer = setTimeout(
+          () => finish({ ok: false, error: "The main model is still working on that request." }),
+          11e4
+        );
+        if (typeof host.onEvent === "function") {
+          dispose = host.onEvent("message.complete", (event) => {
+            if (!event || String(event.session_id ?? "") !== sessionId) return;
+            const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+            const payloadText = typeof payload.text === "string" ? payload.text : "";
+            if (payload.error) {
+              finish({ ok: false, error: String(payload.error).slice(0, 1e3) });
+              return;
+            }
+            if (payload.status === "error" || payload.failed === true) {
+              finish({ ok: false, error: "The main model could not answer that request." });
+              return;
+            }
+            if (!payloadText.trim()) {
+              finish({ ok: false, error: "The main model finished without a spoken answer." });
+              return;
+            }
+            finish({ ok: true, content: payloadText.slice(0, 8e3) });
+          });
+        }
+        (async () => {
+          const params = { session_id: sessionId, text, surface: "voice-live", voice_turn: true };
+          try {
+            await host.request("prompt.submit", params);
+          } catch {
+            await host.request("session.resume", { session_id: sessionId });
+            await host.request("prompt.submit", params);
+          }
+        })().catch(
+          (error) => finish({ ok: false, error: errorText(error, "The chat could not accept that prompt.") })
+        );
+      });
+      reply(outcome);
+    } catch (error) {
+      reply({ ok: false, error: errorText(error, "The chat could not accept that prompt.") });
+    }
+  }
   async refreshStatus() {
     if (LIVE_CONNECTIONS.has(this.state.get().snapshot.connection)) return;
     try {
@@ -2564,6 +2651,9 @@ var VoiceController = class {
       client.on("input.speech_started", () => this.audio?.interrupt("user started speaking")),
       client.on("input.pause_requested", () => {
         void this.audio?.stopMicrophone({ endTurn: false }).then(() => this.notify("neutral", "Microphone paused by voice command.")).catch((error) => this.notify("warning", errorText(error, "The microphone did not pause.")));
+      }),
+      client.on("main_chat.submit", (message) => {
+        void this.handleMainChatSubmit(message);
       }),
       client.on("task.notification", (message) => {
         if (!message.notification.acknowledged) this.notify("success", clamp(message.notification.message));

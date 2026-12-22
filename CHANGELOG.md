@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### MaJorDan383 fork additions
+
+- Bound desktop chats (Hermes 1.0.8+): `continue_hermes_conversation` still tries Hermes API
+  `/api/sessions/{id}/chat` first (works for `api_server`/`bot_room` sessions). When Hermes
+  answers `409 permission_denied` for desktop-owned chats (`source: local|gui`), the gateway
+  now asks the connected client to relay the prompt through its own operator connection:
+  new server event `main_chat.submit` (`id`, `sessionId`, `text`) and client reply
+  `main_chat.result` (`id`, `ok`, `content|error`); `session.start` accepts optional
+  `features: ["main_chat_relay"]`. The Hermes Desktop plugin handles `main_chat.submit` by
+  calling `host.request("prompt.submit", {session_id, text, surface: "voice-live",
+  voice_turn: true})` (with a `session.resume` retry) and reading the final
+  `message.complete` event's `payload.text`. Clients without the feature get a clear
+  "reopen Hermes Desktop" error instead.
+- New voice gateway tools `web_search` and `web_fetch` so the realtime model can answer
+  quick information lookups itself. They call a local loopback helper on
+  `HERMES_LIVE_WEB_TOOLS_PORT` (default 1917) that runs Hermes' own web tools
+  (`tools.web_tools.web_search_tool` / `web_extract_tool`); see
+  `contrib/local-voice-web-tools/`.
+- Delegation prompt (`system-instruction.ts`, compact + verbose): bound chats default to
+  `continue_hermes_conversation` (main chat window) for questions/research/coding/files/
+  actions; `start_background_task` only on explicit background requests or small, easy,
+  short self-contained jobs; pure information lookups use `web_search`/`web_fetch` directly
+  instead of creating tasks.
+- Task completion announcements speak a short result excerpt for a single finished task
+  instead of only pointing at the task inbox.
+- Hermes client (`hermes-runs.client.ts`): retries `409 session_busy` /
+  `session_active_turn` briefly (abort-aware) and skips non-conversation history rows such as
+  `role: "session_meta"` when resuming a chat (fixes resume after a `/chat` turn).
+
 ## 1.4.1 - 2026-12-21
 
 - `hermes-live setup`, `upgrade`, and `plugin install --force` no longer delete a different plugin that is also named `hermes-live`. They stop before writing anything and say how to resolve it, and `hermes-live doctor` reports the conflict.

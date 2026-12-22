@@ -312,6 +312,8 @@ describe("protocol v6", () => {
       "follow_up_background_task",
       "stop_background_task",
       "pause_voice_input",
+      "web_search",
+      "web_fetch",
     ]);
     expect(OPENAI_HERMES_LIVE_TOOLS.every((tool) => tool.type === "function")).toBe(true);
     expect(OPENAI_HERMES_LIVE_TOOLS[0]).toHaveProperty("parameters");
@@ -327,6 +329,8 @@ describe("protocol v6", () => {
       "follow_up_background_task",
       "stop_background_task",
       "pause_voice_input",
+      "web_search",
+      "web_fetch",
     ]);
     expect(HERMES_LIVE_TOOL_DECLARATIONS[0]).toHaveProperty("parametersJsonSchema");
     expect(HERMES_LIVE_TOOL_DECLARATIONS[0]).not.toHaveProperty("parameters");

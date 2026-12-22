@@ -19,9 +19,10 @@ describe("realtime supervisor instruction", () => {
     const instruction = buildSystemInstruction(undefined, false, { bound: true });
 
     expect(instruction).toContain("persisted Hermes conversation is selected");
-    expect(instruction).toContain("call continue_hermes_conversation");
-    expect(instruction).toContain("Use start_background_task for files, terminal work, research, code");
-    expect(instruction).toContain("The user does not have to say background");
+    expect(instruction).toContain("Use continue_hermes_conversation by default");
+    expect(instruction).toContain("main chat window");
+    expect(instruction).toContain("web_search tool and web_fetch");
+    expect(instruction).toContain("Use start_background_task ONLY when the user explicitly asks");
   });
 
   it("advertises voice-controlled input pause only to capable clients", () => {

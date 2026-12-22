@@ -77,6 +77,9 @@ const SessionStartMessageSchema = z
     profileId: ClientMetadataStringSchema.optional(),
     userLabel: ClientMetadataStringSchema.optional(),
     conversation: ConversationSelectionSchema.optional(),
+    // Optional feature flags a client opts into (e.g. "main_chat_relay": the client
+    // can submit the voice turn through the desktop host's prompt.submit RPC).
+    features: z.array(z.enum(["main_chat_relay"])).max(8).optional(),
   })
   .strict();
 
@@ -162,6 +165,18 @@ const SessionCloseMessageSchema = z
   })
   .strict();
 
+// Client answer to the server's main_chat.submit request: the desktop host ran
+// prompt.submit for a bound GUI/local chat and reports the final assistant text.
+const MainChatResultMessageSchema = z
+  .object({
+    type: z.literal("main_chat.result"),
+    id: RequestIdSchema,
+    ok: z.boolean(),
+    content: z.string().max(CLIENT_TEXT_HARD_MAX_CHARS).optional(),
+    error: z.string().max(CLIENT_REASON_MAX_CHARS).optional(),
+  })
+  .strict();
+
 export const ClientMessageSchema = z.discriminatedUnion("type", [
   SessionStartMessageSchema,
   AudioInputMessageSchema,
@@ -173,6 +188,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   TaskFollowUpMessageSchema,
   TaskStopMessageSchema,
   TaskNotificationAckMessageSchema,
+  MainChatResultMessageSchema,
   SessionCloseMessageSchema,
 ]).superRefine((message, context) => {
   if (message.type === "session.start" && message.protocolVersion < 4 && message.conversation !== undefined) {

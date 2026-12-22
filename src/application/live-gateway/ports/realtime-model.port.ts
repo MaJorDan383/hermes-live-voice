@@ -13,6 +13,8 @@ export type LiveToolName =
   | "get_background_task"
   | "follow_up_background_task"
   | "stop_background_task"
+  | "web_search"
+  | "web_fetch"
   | "pause_voice_input";
 
 export interface LiveModelAudio {

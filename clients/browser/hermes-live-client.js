@@ -80,6 +80,7 @@ const KNOWN_SERVER_MESSAGE_TYPES = new Set([
   "transcript.delta",
   "input.speech_started",
   "input.pause_requested",
+  "main_chat.submit",
   "response.started",
   "response.completed",
   "response.cancelled",
@@ -296,6 +297,7 @@ export class HermesLiveClient {
             ...(this.profileId ? { profileId: this.profileId } : {}),
             ...(this.userLabel ? { userLabel: this.userLabel } : {}),
             conversation,
+            features: ["main_chat_relay"],
           });
         } catch (error) {
           failStartup(error, "session_start_send_failed");
@@ -1639,6 +1641,12 @@ export function validateServerMessage(value) {
     case "input.pause_requested":
       requireOnlyKeys(message, ["type", "reason"]);
       requireEnum(message, "reason", ["voice_command"]);
+      break;
+    case "main_chat.submit":
+      requireOnlyKeys(message, ["type", "id", "sessionId", "text"]);
+      requireOpaqueId(message, "id", 128);
+      requireOpaqueId(message, "sessionId");
+      requireBoundedString(message, "text", 100_000);
       break;
     case "response.started":
     case "response.completed":

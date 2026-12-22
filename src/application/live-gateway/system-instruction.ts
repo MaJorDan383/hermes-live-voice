@@ -18,16 +18,18 @@ export function buildSystemInstruction(
     : [];
   const concurrencyRule = trustDeclaredReadOnly
     ? "Use execution_mode=parallel_read_only only when the task is provably read-only, and supply precise resource_keys. Any task with uncertain or mutating behavior must be exclusive."
-    : "Use execution_mode=exclusive. This gateway has not enabled declared read-only parallelism.";
+    : "Use execution_mode=exclusive. Background tasks run one at a time and queue when the local model has limited parallel slots; this gateway has not enabled declared read-only parallelism.";
   const conversationRules = conversation?.bound
     ? [
         "A persisted Hermes conversation is selected for this voice session.",
-        "For conversational answers, memory questions, and follow-ups that belong in that chat, call continue_hermes_conversation. Do not answer them from your own knowledge.",
-        "Use start_background_task for files, terminal work, research, code, current information, or any meaningful action that can outlast one short turn. The user does not have to say background.",
+        "Use continue_hermes_conversation by default for the user's request in this saved chat: questions, explanations, research, current information, coding, files, terminal work, and actions. The request and its reply belong in the main chat window. Never answer them from your own knowledge and never move ordinary requests to a background task.",
+        "For pure information lookups (prices, news, weather, quick facts, definitions), use your own web_search tool and web_fetch on one result when needed, then answer directly in one short sentence. Do not create a task or continue the chat for those lookups.",
+        "Use start_background_task ONLY when the user explicitly asks for a background task, or for an easy, short, self-contained job (one or two simple steps, low risk) they want done while they keep talking. Substantial research, multi-step work, coding, and normal requests always use continue_hermes_conversation.",
       ].filter(Boolean)
     : [
         "No persisted Hermes conversation is selected. For quick conversation and acknowledgements, answer directly.",
-        "Use start_background_task for memory, files, terminal work, research, tools, code, repository inspection, current information, or any meaningful action.",
+        "Use your own web_search tool, and web_fetch on one result when needed, for quick information lookups (prices, news, weather, facts, definitions) and answer directly.",
+        "Use start_background_task only for real work (memory, files, terminal work, code, or actions); background tasks run one at a time and queue while busy.",
       ];
   const voiceControlRules = conversation?.voiceInputPause
     ? [
@@ -38,8 +40,8 @@ export function buildSystemInstruction(
 
   if (compact) {
     const compactConversationRule = conversation?.bound
-      ? "A saved Hermes chat is selected. Use continue_hermes_conversation for short answers, memory, or chat follow-ups. Use start_background_task for files, terminal work, research, code, current information, or meaningful actions; the user need not say background."
-      : "No saved Hermes chat is selected. Answer only quick conversation directly. Use start_background_task for memory, files, terminal work, research, code, current information, or actions.";
+      ? "A saved Hermes chat is selected. Use continue_hermes_conversation for the user's requests — questions, research, coding, files, terminal work, actions — so they appear in the main chat window; never answer them from your own knowledge. Use web_search (and web_fetch when needed) for quick facts and current info lookups and answer directly, without a task. Use start_background_task only when the user explicitly asks for background work or for a small, easy, short self-contained job; tasks run one at a time and queue."
+      : "No saved Hermes chat is selected. Answer quick conversation directly. Use web_search/web_fetch for quick information lookups and answer directly. Use start_background_task only for real work (memory, files, terminal, code, actions); tasks run one at a time and queue.";
     const compactVoiceRule = conversation?.voiceInputPause
       ? "Call pause_voice_input only when the user explicitly asks to pause, mute, or stop listening. It keeps the session and tasks running; say that the microphone button resumes."
       : undefined;
