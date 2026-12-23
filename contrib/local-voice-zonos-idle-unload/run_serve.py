@@ -140,15 +140,21 @@ def install_preload_hook() -> None:
     utterance — the ~10 s Studio load then overlaps the caller's speech.
     """
     try:
+        import threading
+
         from speech_to_speech.api.openai_realtime.service import RealtimeService
         orig = RealtimeService.handle_session_update
 
         def handle_session_update(self, conn_id, event):
             # A live session is a ZONOS use: make sure TTS (and the web-tools
             # helper) are up before the user speaks, and start the idle clock.
+            # ZONOS warms in the background — a cold start after an idle unload
+            # takes ~10 s and must not block this session's audio path; the TTS
+            # proxy revives on demand too if the first reply arrives sooner.
             try:
                 import spawn_voice_stack as _stack
-                _stack.ensure_zonos()
+                threading.Thread(target=_stack.ensure_zonos, name="zonos-warm",
+                                 daemon=True).start()
                 _stack.ensure_web_tools()
             except Exception as exc:  # noqa: BLE001 - ensure is best effort
                 print(f"voice stack ensure failed: {exc}", flush=True)
