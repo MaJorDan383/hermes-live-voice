@@ -54,15 +54,16 @@ STRATA_URL = os.environ.get("STRATA_URL", "http://127.0.0.1:8080/v1")
 STRATA_MODEL = os.environ.get("STRATA_MODEL", "qwen4-35b-a3b-compact")
 QWEN_MODEL = os.environ.get("VOICE_LLM_MODEL", "Qwen/Qwen3.5-4B")
 # "unsloth" = Unsloth Studio hosts the voice LLM (its /api/inference/load +
-#             /v1/chat/completions): loaded on first request, unloaded on idle,
-#             visible/unloadable in the unsloth-lifecycle chip (default)
+#             /v1/chat/completions): loaded on demand; Studio's own idle
+#             auto-unload frees it, visible/unloadable in the unsloth-lifecycle chip (default)
 # "llama" = llama.cpp llama-server (GGUF, Unsloth's build) spawned directly
 # "transformers" = the pipeline's own in-process engine (slow here without the
 #                  causal-conv1d / flash-linear-attention kernels)
 # "strata" = the local Strata model (earlier setup)
 LLM_BACKEND = os.environ.get("VOICE_LLM_BACKEND", "unsloth").strip().lower()
 # The llama/unsloth backends go through the lease proxy (:18436): first request
-# loads Qwen3.5-4B, idle unloads it.
+# loads the voice model. Studio-hosted models follow Studio's own idle
+# auto-unload; only the direct llama-server fallback stops after VOICE_LLM_IDLE_SECONDS.
 LLM_URL = os.environ.get("VOICE_LLM_URL", "http://127.0.0.1:18436/v1")
 LLM_MODEL = os.environ.get("VOICE_LLM_MODEL", "qwen3.5-4b")
 # Language pin for the recogniser + the English-turn CJK-artifact filter.

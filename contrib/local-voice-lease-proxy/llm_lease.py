@@ -1,8 +1,10 @@
 """Lease-style life-cycle for the voice LLM: Qwen3.5-4B, hosted by Unsloth.
 
 The small voice model is only needed while a live-voice conversation is active.
-This module gives it the same lease behaviour the zonos3-tts plugin uses for its
-engine: warm on first use, unload after the conversation goes idle.
+This module warms it on first use. When Unsloth Studio hosts the model, its idle
+unload is left entirely to Studio's own idle auto-unload setting — the lease
+never calls Studio's unload on an idle timer. The direct llama-server fallback
+keeps its own idle stop.
 
 Two hosts are supported, picked by ``VOICE_LLM_BACKEND``:
 
@@ -10,15 +12,21 @@ Two hosts are supported, picked by ``VOICE_LLM_BACKEND``:
       * first request loads the voice model (default
         ``mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF``
         Q4_K_M; ``VOICE_LLM_STUDIO_MODEL``/``VOICE_LLM_STUDIO_VARIANT``
-        override) through
-        Studio's ``POST /api/inference/load``, so the unsloth-lifecycle plugin
-        chip (which reads Studio's status) shows it as loaded and can unload it;
+        override) by sending a minimal ``/v1/chat/completions`` request naming
+        it, so Studio's Model auto-switch loads it with API provenance
+        (``user_initiated=False``; not the UI-pinned ``/api/inference/load``
+        route). The unsloth-lifecycle plugin chip (which reads Studio's status)
+        shows it as loaded and can unload it;
       * chat calls are proxied to Studio's OpenAI-compatible server;
       * a realtime session opening (``session.update``) preloads the model in the
         background so the cold load overlaps the caller's first utterance;
-      * after ``VOICE_LLM_IDLE_SECONDS`` without a request the watchdog calls
-        ``POST /api/inference/unload`` and leaves Studio empty (restoring a
-        previously resident model is opt-in via ``VOICE_LLM_RESTORE_PREVIOUS=1``).
+      * **idle unload stays Studio's job.** The lease never calls
+        ``POST /api/inference/unload`` on its own idle timer, so Studio's own
+        idle auto-unload setting (``openai_api_auto_unload_idle_seconds`` /
+        Model auto-switch) is not overridden. A lease load is an API load, so
+        Studio frees it after its configured idle TTL (``auto_unload_api_only``
+        spares only models a user loaded from the Studio UI); the lease simply
+        loads the model again on demand if Studio has already freed it.
       Studio is started headless (``unsloth studio --api-only``, via the
       unsloth-lifecycle plugin's launcher, honouring ``STUDIO_HOME``) when it is
       not running.
@@ -30,9 +38,9 @@ Two hosts are supported, picked by ``VOICE_LLM_BACKEND``:
       stopped after the idle window. Not visible to the Unsloth Studio chip.
 
   * Pipeline LLM calls go to the proxy on 127.0.0.1:18436 in both cases.
-  * Every request (and every streamed chunk) refreshes `last_used`; the
-    watchdog frees the model after `VOICE_LLM_IDLE_SECONDS` (default 180)
-    without a request.
+  * Every request (and every streamed chunk) refreshes `last_used`;
+    ``VOICE_LLM_IDLE_SECONDS`` (default 180) stops only the direct llama-server
+    fallback. Studio-hosted models follow Studio's own idle auto-unload.
 """
 
 from __future__ import annotations
@@ -84,9 +92,12 @@ STUDIO_READY_S = float(os.environ.get("VOICE_LLM_STUDIO_READY_S", "90"))
 
 PROXY_PORT = int(os.environ.get("VOICE_LLM_PROXY_PORT", "18436"))
 IDLE_SECONDS = float(os.environ.get("VOICE_LLM_IDLE_SECONDS", "180"))
-# Put Studio's previous model back after a voice call? Off by default: with the
-# voice model idle-unloaded, restoring the other model only means the next call
-# has to swap it out again (~10 s cold load). Studio is left empty instead.
+# Applies ONLY to the direct llama-server fallback. A Studio-hosted voice model
+# follows Unsloth Studio's own idle auto-unload setting; this module never
+# overrides that with a second timer.
+# Put Studio's previous model back after an explicit voice-lease unload? Off by
+# default: with the voice model unloaded by Studio, restoring the other model
+# only means the next call has to swap it out again (~10 s cold load).
 # VOICE_LLM_RESTORE_PREVIOUS=1 re-enables the restore path.
 RESTORE_PREVIOUS = os.environ.get("VOICE_LLM_RESTORE_PREVIOUS", "0").strip().lower() in ("1", "true", "yes", "on")
 LOG_DIR = pathlib.Path(os.environ.get(
@@ -329,6 +340,34 @@ class StudioLlmLease:
         return False
 
     # -- lifecycle ---------------------------------------------------------
+    def _api_load(self, model: str, variant: str) -> tuple[int | None, str]:
+        """Load through Studio's OpenAI auto-switch: an API load, not a UI pin.
+
+        Studio's ``/api/inference/load`` (the dashboard/direct load route) records
+        every load as user-initiated (UI provenance). With ``auto_unload_api_only``
+        on (this box's setting: "only unload models loaded by the API"), Studio's
+        idle auto-unload spares UI-loaded models — so that route would pin the
+        voice model out of Studio's idle unload and the live-voice stack would
+        have to unload it itself. A minimal ``/v1/chat/completions`` request naming
+        the model instead goes through Studio's Model auto-switch path, which
+        loads with ``user_initiated=False`` — the API provenance Studio frees
+        after its own ``auto_unload_idle_seconds`` TTL.
+
+        Returns ``(status_code | None, detail)``; ``None`` means no response.
+        """
+        target = f"{model}:{variant}" if variant else model
+        payload = {
+            "model": target,
+            "messages": [{"role": "user", "content": "warm up"}],
+            "max_tokens": 1,
+            "stream": False,
+        }
+        r = self._post("/v1/chat/completions", payload, timeout=120.0)
+        if r is None:
+            return None, "no response"
+        detail = f"HTTP {r.status_code}: {r.text[:200]}" if r.status_code >= 300 else f"HTTP {r.status_code}"
+        return r.status_code, detail
+
     def _release_owned_model(self, why: str) -> None:
         """Unload the Studio model this lease loaded (when the selection changes)."""
         target = self._owned_model
@@ -347,7 +386,7 @@ class StudioLlmLease:
         self._call_seq += 1  # a real request is here: abort any background restore
         with self._lock:
             sel = voice_settings.current()
-            model, variant, ctx = sel["model"], sel["variant"], sel["ctx"]
+            model, variant = sel["model"], sel["variant"]
             if self._direct._alias != model:
                 if self._direct_active:
                     self._direct.stop()
@@ -373,19 +412,16 @@ class StudioLlmLease:
                 self._release_owned_model("voice model selection changed")
                 loaded, loading = self._loaded()
             if model in loaded:
-                # Already resident — our own lease window, or the user loaded it in
-                # Studio themselves. Don't take ownership: only a load the lease
-                # issued is auto-unloaded after the idle window.
+                # Already resident — our own lease-owned load, or the user loaded it in
+                # Studio themselves. Don't take ownership: a lease load is an API load,
+                # and Studio's own idle auto-unload frees it after its configured TTL.
                 self.last_used = time.time()
                 if self._active:
                     self._owned_model = model
                 return True
-            body = {"model_path": model, "max_seq_length": ctx}
-            if variant:
-                body["gguf_variant"] = variant
             if model not in loading:
-                # Remember what Studio held so the watchdog can put it back after
-                # the call (the voice model takes the single resident slot).
+                # Remember what Studio held for an explicit unload's restore path
+                # (the voice model takes the single resident slot).
                 st = self._status()
                 prev = next((m for m in (st.get("loaded") or [])
                              if isinstance(m, str) and m != model), "")
@@ -397,19 +433,20 @@ class StudioLlmLease:
                     log.info("llm lease: %s is resident; it will be restored after the call", prev)
                 else:
                     self._previous = None
-                log.info("llm lease: loading %s (%s) in Unsloth Studio", model, variant or "auto")
-                r = self._post("/api/inference/load", body, timeout=120.0)
-                if r is None or not (200 <= r.status_code < 300):
-                    detail = f"HTTP {r.status_code}: {r.text[:200]}" if r is not None else "no response"
-                    if r is not None and r.status_code in (409, 423, 429, 503):
+                log.info("llm lease: loading %s (%s) in Unsloth Studio via API auto-switch",
+                         model, variant or "auto")
+                code, detail = self._api_load(model, variant)
+                if code is None or not (200 <= code < 300):
+                    if code in (409, 423, 429, 503):
                         # Studio is busy (another load/chat in flight): wait it out
                         # instead of starting a competing llama-server on the same GPU.
                         log.info("llm lease: Studio is busy (%s) — waiting for it", detail)
                     else:
-                        log.error("llm lease: Studio refused the load (%s) — falling back to llama-server", detail)
+                        log.error("llm lease: Studio refused the API load (%s) — falling back to llama-server", detail)
                         return self._fallback(wait_s)
                 else:
-                    self._active = True  # the lease owns this load → idle unload will free it
+                    # Studio's own idle auto-unload frees this API-loaded model
+                    self._active = True
                     self._owned_model = model
             deadline = time.time() + wait_s
             idle = 0
@@ -428,10 +465,12 @@ class StudioLlmLease:
                     replace += 1
                     if replace >= 3:
                         log.info("llm lease: Studio holds %s — requesting the voice model again", loaded[0])
-                        r2 = self._post("/api/inference/load", body, timeout=120.0)
-                        if r2 is not None and 200 <= r2.status_code < 300:
+                        code2, detail2 = self._api_load(model, variant)
+                        if code2 is not None and 200 <= code2 < 300:
                             self._active = True
                             self._owned_model = model
+                        else:
+                            log.warning("llm lease: Studio API load retry failed (%s)", detail2)
                         replace = 0
                 else:
                     replace = 0
@@ -533,15 +572,24 @@ class StudioLlmLease:
 
     # -- watchdog ----------------------------------------------------------
     def watchdog(self) -> None:
+        """Stop only our direct llama-server fallback when idle.
+
+        The Studio-hosted voice model is deliberately left alone: Unsloth
+        Studio's own idle auto-unload setting decides when it frees an
+        API-loaded model, and this lease never overrides it by calling
+        ``/api/inference/unload`` on its own timer. When a later request finds
+        Studio has already freed the model, ensure() loads it again.
+        """
         while True:
             time.sleep(5)
             try:
                 with self._lock:
                     if not self.last_used or (time.time() - self.last_used) <= IDLE_SECONDS:
                         continue
-                    if self._active or self._direct_active:
-                        self._unload_locked(f"idle for {time.time() - self.last_used:.0f}s",
-                                            restore=True)
+                    if self._direct_active:
+                        self._direct.stop()
+                        self._direct_active = False
+                        self.last_used = 0.0
             except Exception:
                 log.exception("llm lease watchdog error")
 
@@ -915,6 +963,11 @@ def start_lease_proxy(port: int = PROXY_PORT) -> LlmLease:
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, name="llm-lease-proxy",
                      daemon=True).start()
-    log.info("llm lease proxy on http://127.0.0.1:%d/v1 -> %s (backend %s, idle %.0fs)",
-             port, UPSTREAM_FOR_PROXY, "unsloth" if USE_STUDIO else "llama", IDLE_SECONDS)
+    if USE_STUDIO:
+        log.info("llm lease proxy on http://127.0.0.1:%d/v1 -> %s (backend unsloth; idle "
+                 "unload follows Studio's setting; direct-fallback idle %.0fs)",
+                 port, UPSTREAM_FOR_PROXY, IDLE_SECONDS)
+    else:
+        log.info("llm lease proxy on http://127.0.0.1:%d/v1 -> %s (backend llama, idle %.0fs)",
+                 port, UPSTREAM_FOR_PROXY, IDLE_SECONDS)
     return LEASE
