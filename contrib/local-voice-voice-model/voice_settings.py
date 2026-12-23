@@ -73,6 +73,9 @@ def current() -> dict:
         source = "env" if os.environ.get("VOICE_LLM_STUDIO_MODEL") else "default"
     if "variant" in data:
         variant = _clean_variant(data.get("variant"))  # explicit "" means Studio auto-pick
+    elif source == "override":
+        # A bare override file (model only) must not inherit the default 4B's Q4_K_M label.
+        variant = ""
     else:
         variant = _clean_variant(os.environ.get("VOICE_LLM_STUDIO_VARIANT", DEFAULT_VARIANT))
     ctx = _clean_ctx(data.get("ctx") if data.get("ctx") is not None else DEFAULT_CTX)

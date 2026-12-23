@@ -4,6 +4,14 @@
 
 ### MaJorDan383 fork additions
 
+- **Proxy/voice-model optimizations + bug fixes.** `StudioLlmLease.ensure` fast path (≤1.5 s
+  after a lease-owned request skips Studio health/status HTTP); `main_slot` caches parsed
+  `config.yaml` by mtime and Studio status snapshot for 4 s (cloud-main resolves stop paying ~100 ms
+  Studio round-trips); Strata target uses the provider's exact model id (no `.gguf` stripping);
+  bare voice-model override files no longer inherit the default 4B's `Q4_K_M` variant;
+  `enable_thinking` string forms ("false", "0", "no", "off") are stripped too; `llm_lease.py`
+  added under `contrib/local-voice-lease-proxy/`.
+
 - **Do not speak model reasoning (keep reasoning enabled).** Bridge `think_filter.py` + llm_lease
   proxy: removes the pipeline's `chat_template_kwargs.enable_thinking=false` request override so
   models follow their Unsloth/Studio custom settings and reason normally; filters SSE/tool/JSON

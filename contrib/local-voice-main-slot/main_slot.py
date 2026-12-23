@@ -47,6 +47,11 @@ CACHE_TTL_S = 2.0
 _LOCK = threading.Lock()
 _CACHE: dict = {"at": 0.0, "value": None, "why": "startup"}
 _LAST_STATE: list = [None]
+_CONFIG_CACHE: dict = {"mtime": None, "value": {}}
+_CONFIG_LOCK = threading.Lock()
+_STUDIO_CACHE: dict = {"at": 0.0, "value": None}
+_STUDIO_LOCK = threading.Lock()
+_STUDIO_SNAPSHOT_TTL_S = 4.0
 
 PROVIDER_PREFIXES = ("unsloth/", "strata/", "llamacpp/", "llama.cpp/", "llama-cpp/", "hermes/")
 
@@ -107,13 +112,27 @@ def _hermes_key() -> str:
 
 
 def _hermes_config() -> dict:
+    """Parsed config.yaml, cached until its mtime/size changes (avoids re-parsing
+    YAML on every 2 s voice request while keeping config switches visible)."""
+    path = _HERMES_HOME / "config.yaml"
     try:
-        import yaml
-
-        return yaml.safe_load((_HERMES_HOME / "config.yaml").read_text(encoding="utf-8")) or {}
-    except Exception as exc:  # noqa: BLE001
-        log.debug("main slot: could not read config.yaml: %s", exc)
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
         return {}
+    with _CONFIG_LOCK:
+        if _CONFIG_CACHE["mtime"] == stamp:
+            return _CONFIG_CACHE["value"] or {}
+        try:
+            import yaml
+
+            value = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("main slot: could not read config.yaml: %s", exc)
+            value = {}
+        _CONFIG_CACHE["mtime"] = stamp
+        _CONFIG_CACHE["value"] = value if isinstance(value, dict) else {}
+        return _CONFIG_CACHE["value"]
 
 
 # --------------------------------------------------------------------------
@@ -201,24 +220,43 @@ def _healthy(origin: str, headers: dict | None = None) -> bool:
         return False
 
 
-def _resolve_unsloth(session_model: str) -> dict | None:
-    """Main model resident in Unsloth Studio (Studio already runs --parallel)."""
+def _studio_snapshot() -> tuple[str, list[str]]:
+    """Studio API key + currently loaded/active model ids, cached briefly.
+
+    Cloud-main sessions resolve every couple of seconds; without this cache each
+    resolve paid Studio /api/health + /api/inference/status (~100 ms) just to
+    discover the cloud model has no local slot.
+    """
+    now = time.monotonic()
+    with _STUDIO_LOCK:
+        cached = _STUDIO_CACHE["value"]
+        if cached is not None and (now - _STUDIO_CACHE["at"]) < _STUDIO_SNAPSHOT_TTL_S:
+            return cached
     key = _env_value("HERMES_CUSTOM_UNSLOTH_API_KEY")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
+    candidates: list[str] = []
     try:
         with httpx.Client(timeout=httpx.Timeout(2.5, connect=1.0)) as client:
             h = client.get(STUDIO_BASE + "/api/health", headers=headers)
-            if h.status_code != 200 or (h.json() or {}).get("status") != "healthy":
-                return None
-            st = client.get(STUDIO_BASE + "/api/inference/status", headers=headers).json() or {}
+            if h.status_code == 200 and (h.json() or {}).get("status") == "healthy":
+                st = client.get(STUDIO_BASE + "/api/inference/status", headers=headers).json() or {}
+                for m in st.get("loaded") or []:
+                    if isinstance(m, str) and m not in candidates:
+                        candidates.append(m)
+                active = st.get("active_model")
+                if isinstance(active, str) and active and active not in candidates:
+                    candidates.append(active)
     except Exception:
-        return None
-    candidates: list[str] = []
-    for m in st.get("loaded") or []:
-        if isinstance(m, str):
-            candidates.append(m)
-    if isinstance(st.get("active_model"), str):
-        candidates.append(st["active_model"])
+        candidates = []
+    value = (key, candidates)
+    with _STUDIO_LOCK:
+        _STUDIO_CACHE.update(at=now, value=value)
+    return value
+
+
+def _resolve_unsloth(session_model: str) -> dict | None:
+    """Main model resident in Unsloth Studio (Studio already runs --parallel)."""
+    key, candidates = _studio_snapshot()
     for cand in candidates:
         if _same_model(session_model, cand):
             return {
@@ -250,7 +288,8 @@ def _resolve_strata(session_model: str) -> dict | None:
     except Exception:
         return None
     matched = next((m for m in models if _same_model(session_model, m)), session_model)
-    return {"kind": "strata", "origin": origin, "model": _norm_model(matched) or matched, "key": key}
+    # Use the provider's exact model id (Strata rejects renamed/stripped ids).
+    return {"kind": "strata", "origin": origin, "model": matched, "key": key}
 
 
 def _resolve_hermes_local(session_model: str) -> dict | None:
