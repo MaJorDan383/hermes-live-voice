@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 BRIDGE = Path(__file__).resolve().parent
@@ -140,18 +142,182 @@ def _provider_models() -> list[str]:
     return out
 
 
+_CACHE_FILE = BRIDGE / "state" / "studio_catalog.json"
+_INVENTORY_TTL_S = 45.0
+_INV_LOCK = threading.Lock()
+_INV_CACHE: dict = {"at": 0.0, "models": []}
+
+
+def _hermes_home() -> Path:
+    return Path(os.environ.get("HERMES_HOME") or (BRIDGE.parents[2]))
+
+
+def _studio_key() -> str:
+    key = os.environ.get("HERMES_CUSTOM_UNSLOTH_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        for line in (_hermes_home() / ".env").read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"\s*(?:export\s+)?HERMES_CUSTOM_UNSLOTH_API_KEY\s*=\s*(.+)$", line)
+            if m:
+                return m.group(1).strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def _studio_base() -> str:
+    return os.environ.get("VOICE_LLM_STUDIO_URL", "http://127.0.0.1:8888").rstrip("/")
+
+
+def _studio_local_inventory() -> list:
+    """Studio's local model inventory, cached briefly (mirrors the Unsloth plugin)."""
+    now = time.monotonic()
+    with _INV_LOCK:
+        if _INV_CACHE["at"] and (now - _INV_CACHE["at"]) < _INVENTORY_TTL_S:
+            return list(_INV_CACHE["models"])
+    models: list = []
+    try:
+        req = urllib.request.Request(_studio_base() + "/api/models/local",
+                                     headers={"Authorization": f"Bearer {_studio_key()}"})
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(data, dict) and isinstance(data.get("models"), list):
+            models = data["models"]
+    except Exception:
+        models = []
+    if models:
+        with _INV_LOCK:
+            _INV_CACHE["at"] = now
+            _INV_CACHE["models"] = models
+        try:
+            _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _CACHE_FILE.write_text(json.dumps(models, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    elif not _INV_CACHE["models"]:
+        # last good snapshot survives a Studio-down poll
+        try:
+            cached = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(cached, list):
+                models = cached
+        except Exception:
+            models = []
+    with _INV_LOCK:
+        return list(_INV_CACHE["models"] or models)
+
+
+def _chat_filter():
+    """Shared chat-model classifier from the unsloth-lifecycle plugin."""
+    try:
+        import importlib.util
+        import sys
+
+        name = "unsloth_live_catalog_filter"
+        mod = sys.modules.get(name)
+        if mod is None or not hasattr(mod, "is_chat_model"):
+            path = _hermes_home() / "plugins" / "unsloth-lifecycle" / "unsloth_catalog.py"
+            if not path.is_file():
+                return None
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+        return getattr(mod, "is_chat_model", None)
+    except Exception:
+        return None
+
+
+def _studio_loaded_ids() -> list[str]:
+    try:
+        req = urllib.request.Request(_studio_base() + "/api/inference/status",
+                                     headers={"Authorization": f"Bearer {_studio_key()}"})
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            st = json.loads(resp.read().decode("utf-8", "replace"))
+        ids = [m for m in (st.get("loaded") or []) if isinstance(m, str)]
+        active = st.get("active_model")
+        if isinstance(active, str) and active and active not in ids:
+            ids.append(active)
+        return ids
+    except Exception:
+        return []
+
+
+def _unsloth_plugin_catalog() -> list[dict]:
+    """The Unsloth plugin's own menu catalogue snapshot (updated by the plugin often)."""
+    path = _hermes_home() / "cache" / "unsloth-lifecycle" / "catalog.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    out: list[dict] = []
+    if isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            mid = entry.get("id")
+            if not isinstance(mid, str) or not mid.strip():
+                continue
+            out.append({
+                "id": mid,
+                "label": str(entry.get("label") or mid),
+                "raw": mid,
+                "resident": bool(entry.get("resident")),
+            })
+    return out
+
+
 def options_info() -> dict:
-    """Current selection + selectable model ids/formatted options for a picker."""
+    """Current selection + selectable models mirroring the Unsloth plugin's catalogue.
+
+    Primary source is the Unsloth plugin's own snapshot
+    (``cache/unsloth-lifecycle/catalog.json``), refreshed whenever that plugin polls.
+    If it is absent, fall back to the same two inputs the plugin builds it from:
+      1. declared models in Hermes config ``providers.unsloth.models`` (pruned/synced often)
+      2. Studio's live local inventory ``/api/models/local`` (new models appear here first)
+    both filtered through the shared ``unsloth_catalog.is_chat_model`` classifier.
+    """
     cur = current()
+    catalog = _unsloth_plugin_catalog()
+    if catalog:
+        ids = [o["id"] for o in catalog]
+        if cur["model"] not in ids:
+            catalog.insert(0, {"id": cur["model"], "label": cur["model"].split("/")[-1], "raw": cur["model"], "resident": False})
+        return {"current": cur, "options": catalog, "state_file": str(STATE_FILE), "source": "unsloth-plugin-catalog"}
+    is_chat = _chat_filter()
+    inventory = _studio_local_inventory()
+    inv = {e["id"]: e for e in inventory if isinstance(e, dict) and isinstance(e.get("id"), str)}
+    live_ids: list[str] = []
+    for entry in inventory:
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(mid, str) or not mid.strip() or mid.lower().startswith("ref:"):
+            continue
+        if mid in live_ids:
+            continue
+        if is_chat is None or is_chat(entry, mid):
+            live_ids.append(mid)
+
+    def chat_ok(mid: str) -> bool:
+        if is_chat is None:
+            return True
+        return bool(is_chat(inv.get(mid), mid))
+
+    declared = [m for m in _provider_models() if m and chat_ok(m)]
+    loaded = _studio_loaded_ids()
     ids: list[str] = []
-    for m in [cur["model"], *_provider_models(), _clean_model(os.environ.get("VOICE_LLM_STUDIO_MODEL")), _clean_model(DEFAULT_MODEL)]:
-        if m and m not in ids:
-            ids.append(m)
+    for mid in [*declared, *live_ids, *loaded]:
+        if mid and mid not in ids and chat_ok(mid):
+            ids.append(mid)
+    # current selection stays pickable even if the classifier or list changed under it
+    if cur["model"] and cur["model"] not in ids:
+        ids.insert(0, cur["model"])
+
     options = []
     for model_id in ids:
-        short = model_id.split("/")[-1] if "/" in model_id else model_id
-        options.append({"id": model_id, "label": short, "raw": model_id})
-    return {"current": cur, "options": options, "state_file": str(STATE_FILE)}
+        entry = inv.get(model_id) or {}
+        label = str(entry.get("display_name") or model_id)
+        options.append({"id": model_id, "label": label, "raw": model_id, "resident": model_id in loaded})
+    return {"current": cur, "options": options, "state_file": str(STATE_FILE), "source": "computed"}
 
 
 if __name__ == "__main__":

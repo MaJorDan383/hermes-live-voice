@@ -4,6 +4,13 @@
 
 ### MaJorDan383 fork additions
 
+- **Mirror Unsloth plugin catalogue + fix leased model routing.** Voice-model options read the
+  Unsloth plugin's own `cache/unsloth-lifecycle/catalog.json` (live-updated by that plugin; fallback
+  to config + Studio inventory + shared chat filter). The lease proxy rewrites the chat request
+  `model` to the selected voice model on the leased path (it previously forwarded the original
+  default id), so Studio loads/serves the selected model. Verified catalog equality and request
+  body/response model = selected LiquidAI model.
+
 - **Voice model picker / runtime selection for cloud main models.** The leased Unsloth voice model
   is now selectable at runtime (`bridge/state/voice_model.json`): CLI `voice_model.py`
   list/get/set/reset, bridge endpoint `:1917/voice_model`, plugin API `/voice_model`, and a
