@@ -200,10 +200,22 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            # The Live Voice desktop plugin may call /voice_model directly from the renderer.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.end_headers()
             self.wfile.write(body)
         except OSError:
             pass
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
@@ -215,6 +227,13 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception:
                 data = {"sessionId": None}
             self._send(200, data)
+        elif self.path == "/voice_model":
+            try:
+                import voice_settings as vs
+
+                self._send(200, {"ok": True, **vs.options_info()})
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]})
         else:
             self._send(404, {"ok": False, "error": "not_found"})
 
@@ -234,6 +253,27 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(body, dict):
             self._send(400, {"ok": False, "error": "invalid_json"})
+            return
+        if self.path == "/voice_model":
+            try:
+                import voice_settings as vs
+
+                if body.get("action") == "reset" or body.get("reset") is True:
+                    cur = vs.reset()
+                    payload = {"ok": True, "reset": True, **vs.options_info()}
+                else:
+                    model = body.get("model")
+                    if not isinstance(model, str) or not model.strip():
+                        self._send(400, {"ok": False, "error": "model is required"})
+                        return
+                    variant = body.get("variant") if isinstance(body.get("variant"), str) else None
+                    ctx = body.get("ctx") if isinstance(body.get("ctx"), (int, float)) else None
+                    cur = vs.set_choice(model, variant=variant, ctx=ctx)
+                    payload = {"ok": True, **vs.options_info()}
+                _log(f"voice model set -> {payload['current']['model']} (source={payload['current']['source']})")
+                self._send(200, payload)
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]})
             return
         if self.path == "/focused_session":
             sid = body.get("sessionId")

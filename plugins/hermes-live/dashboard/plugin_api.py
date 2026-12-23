@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 
 
 log = logging.getLogger(__name__)
@@ -483,6 +483,53 @@ def _safe_task_capabilities(value: Any) -> dict[str, Any] | None:
     if "maxConcurrent" in result and "declaredReadOnlyTrusted" in result:
         result["parallel"] = result["maxConcurrent"] > 1 and result["declaredReadOnlyTrusted"]
     return result or None
+
+
+VOICE_MODEL_URL = "http://127.0.0.1:1917/voice_model"
+
+
+@router.get("/voice_model")
+async def voice_model_get() -> dict[str, Any]:
+    """Local Unsloth voice-model choice (fallback when the main model is cloud)."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0), trust_env=False) as client:
+            r = await client.get(VOICE_MODEL_URL, headers={"Accept": "application/json"})
+            data = r.json() if r.status_code == 200 else {}
+        if isinstance(data, dict) and data.get("options"):
+            return data
+        return {"ok": False, "current": None, "options": [], "error": "bridge voice-model endpoint unavailable"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "current": None, "options": [], "error": f"bridge unreachable: {type(exc).__name__}"}
+
+
+@router.post("/voice_model")
+async def voice_model_post(request: Request) -> dict[str, Any]:
+    """Set/reset the local Unsloth voice model for cloud-main voice sessions."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "error": "invalid json"}
+    if not isinstance(body, dict):
+        return {"ok": False, "error": "invalid json"}
+    safe: dict[str, Any] = {}
+    if body.get("action") == "reset" or body.get("reset") is True:
+        safe["action"] = "reset"
+    else:
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip() or len(model) > 512:
+            return {"ok": False, "error": "model is required"}
+        safe["model"] = model.strip()
+        if isinstance(body.get("variant"), str):
+            safe["variant"] = body["variant"].strip()[:40]
+        if isinstance(body.get("ctx"), (int, float)):
+            safe["ctx"] = int(body["ctx"])
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=1.0), trust_env=False) as client:
+            r = await client.post(VOICE_MODEL_URL, json=safe, headers={"Accept": "application/json"})
+            data = r.json() if r.status_code == 200 else {"ok": False, "error": f"bridge HTTP {r.status_code}"}
+        return data if isinstance(data, dict) else {"ok": False, "error": "bad bridge response"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"bridge unreachable: {type(exc).__name__}"}
 
 
 @router.websocket("/live")

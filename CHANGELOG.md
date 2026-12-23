@@ -4,6 +4,13 @@
 
 ### MaJorDan383 fork additions
 
+- **Voice model picker / runtime selection for cloud main models.** The leased Unsloth voice model
+  is now selectable at runtime (`bridge/state/voice_model.json`): CLI `voice_model.py`
+  list/get/set/reset, bridge endpoint `:1917/voice_model`, plugin API `/voice_model`, and a
+  "Voice model" picker in the Live Voice composer strip (with direct bridge fallback). Switching
+  unloads the previously lease-owned model and loads the new one live; variant omitted means
+  Studio's default quant. Verified via fake-Studio switch test + live proxy load.
+
 - **Main-model parallel slot for the voice LLM.** Gateway publishes the focused Hermes session
   id to the bridge web-tools helper (`/focused_session` → `state/focused_session.json`, cleared
   on close); `bridge/main_slot.py` resolves the session's local main model across Unsloth Studio,
