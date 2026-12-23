@@ -4,6 +4,12 @@
 
 ### MaJorDan383 fork additions
 
+- **Do not speak model reasoning (keep reasoning enabled).** Bridge `think_filter.py` + llm_lease
+  proxy: removes the pipeline's `chat_template_kwargs.enable_thinking=false` request override so
+  models follow their Unsloth/Studio custom settings and reason normally; filters SSE/tool/JSON
+  responses to drop `reasoning_content`/`reasoning` deltas and inline `<think>`/harmony analysis
+  channels, forwarding only final reply content (tool calls/usage/finish preserved).
+
 - **Mirror Unsloth plugin catalogue + fix leased model routing.** Voice-model options read the
   Unsloth plugin's own `cache/unsloth-lifecycle/catalog.json` (live-updated by that plugin; fallback
   to config + Studio inventory + shared chat filter). The lease proxy rewrites the chat request
