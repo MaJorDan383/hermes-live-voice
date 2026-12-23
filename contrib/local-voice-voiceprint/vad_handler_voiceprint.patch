@@ -1,0 +1,166 @@
+diff --git "a/C:\\Users\\MaJor\\AppData\\Local\\hermes\\hermes-live\\local-voice\\.venv\\Lib\\site-packages\\speech_to_speech\\VAD\\vad_handler.py.bak_voiceprint" "b/C:\\Users\\MaJor\\AppData\\Local\\hermes\\hermes-live\\local-voice\\.venv\\Lib\\site-packages\\speech_to_speech\\VAD\\vad_handler.py"
+index d6027c4..f6bf054 100644
+--- "a/C:\\Users\\MaJor\\AppData\\Local\\hermes\\hermes-live\\local-voice\\.venv\\Lib\\site-packages\\speech_to_speech\\VAD\\vad_handler.py.bak_voiceprint"
++++ "b/C:\\Users\\MaJor\\AppData\\Local\\hermes\\hermes-live\\local-voice\\.venv\\Lib\\site-packages\\speech_to_speech\\VAD\\vad_handler.py"
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import time
+ from collections.abc import Iterator
+ from dataclasses import dataclass
+@@ -99,6 +100,19 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+         self.realtime_processing_pause = realtime_processing_pause
+         self.text_output_queue = text_output_queue
+         self.speculative_turns = speculative_turns
++        try:
++            from voiceprint_gate import get_gate
++
++            self._speaker_gate = get_gate()
++        except Exception as exc:  # noqa: BLE001 - gate is optional
++            logger.debug("speaker gate unavailable: %s", exc)
++            self._speaker_gate = None
++        self._speaker_checked = False
++        self._speaker_rejected = False
++        self._speaker_gate_wait_ms = float(os.environ.get("HERMES_SPEAKER_GATE_WAIT_MS", "700"))
++        if self._speaker_gate is not None:
++            logger.info("Speaker gate active (threshold=%.2f wait=%.0fms)",
++                        self._speaker_gate.threshold, self._speaker_gate_wait_ms)
+         self.speculative_reopen_ms = speculative_reopen_ms
+         self.short_segment_merge_ms = max(0, short_segment_merge_ms)
+         self._last_turn_detection: dict | None = None
+@@ -566,6 +580,18 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+         if not self.should_listen.is_set():
+             return
+ 
++        # Pick up a voiceprint enrolled while the pipeline was already running.
++        if self._speaker_gate is None:
++            try:
++                from voiceprint_gate import get_gate
++
++                gate = get_gate()
++                if gate is not None:
++                    self._speaker_gate = gate
++                    logger.info("Speaker gate enabled (threshold=%.2f)", gate.threshold)
++            except Exception:  # noqa: BLE001
++                pass
++
+         # Normal listening mode
+         self._log_chunks += 1
+         audio_int16 = np.frombuffer(audio_chunk, dtype=np.int16)
+@@ -620,6 +646,20 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+             )
+             self.speculative_turns.speech_candidate_started(effective_start_ms)
+             active_speech_min_ms = self._active_speech_min_ms(effective_start_ms)
++            if self._speaker_rejected:
++                active_speech_min_ms = float("inf")
++            elif self._speaker_gate is not None and not self._speaker_checked:
++                if effective_active_speech_duration_ms < self._speaker_gate_wait_ms:
++                    active_speech_min_ms = float("inf")
++                else:
++                    gate_audio = self._speaker_gate_buffer_audio()
++                    ok = True
++                    if gate_audio is not None and len(gate_audio) > 0:
++                        ok, _score = self._speaker_gate_check_audio(gate_audio, "live")
++                    self._speaker_checked = True
++                    if not ok:
++                        self._speaker_rejected = True
++                        active_speech_min_ms = float("inf")
+             if effective_active_speech_duration_ms >= active_speech_min_ms:
+                 turn_id, turn_revision, reopened = self._ensure_turn_for_speech_start(effective_start_ms)
+                 self._speech_started_emitted = True
+@@ -703,7 +743,11 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+                 active_speech_duration_ms = self._current_active_speech_duration_ms()
+                 start_ms = max(0, self._audio_ms - int(duration_ms))
+ 
+-                if active_speech_duration_ms >= self._active_speech_min_ms(start_ms):
++                if (
++                    active_speech_duration_ms >= self._active_speech_min_ms(start_ms)
++                    and not self._speaker_rejected
++                    and (self._speaker_gate is None or self._speaker_checked)
++                ):
+                     self._log_progressive_yields += 1
+                     logger.debug(
+                         "VAD: yielding progressive audio (segment=%.0fms, active=%.0fms, interval=%.2fs)",
+@@ -726,6 +770,19 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+         if vad_output is not None:
+             # A new prefix or stitched segment can outgrow received audio.
+             self._window_check_after_samples = 0
++            if self._speaker_rejected:
++                logger.info("VAD: discarded segment rejected by speaker gate")
++                if self._speech_started_emitted:
++                    self.speculative_turns.segment_discarded()
++                else:
++                    self.speculative_turns.speech_candidate_cancelled()
++                self._speech_started_emitted = False
++                self._speaker_checked = False
++                self._speaker_rejected = False
++                self._pending_short_segment = None
++                self._discard_streaming_utterance()
++                self.last_process_time = 0.0
++                return
+             if len(vad_output) == 0:
+                 logger.info("VAD: phantom trigger (empty buffer), closing speech pair")
+                 if self._speech_started_emitted and self.text_output_queue:
+@@ -807,6 +864,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+                         duration_ms,
+                         active_speech_duration_ms,
+                     )
++                if self._speaker_gate is not None and not self._speaker_checked and not self._speaker_rejected:
++                    ok, _score = self._speaker_gate_check_audio(array, "end")
++                    self._speaker_checked = True
++                    if not ok:
++                        logger.info("VAD: discarded short non-user segment (speaker gate)")
++                        self.speculative_turns.speech_candidate_cancelled()
++                        self._speech_started_emitted = False
++                        self._speaker_checked = False
++                        self._discard_streaming_utterance()
++                        self.last_process_time = 0.0
++                        return
+                 if not self._speech_started_emitted:
+                     turn_id, turn_revision, reopened = self._ensure_turn_for_speech_start(start_ms)
+                     if self.text_output_queue:
+@@ -889,6 +957,42 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
+                 )
+                 self.last_process_time = 0.0
+                 self._speech_started_emitted = False
++                self._speaker_checked = False
++                self._speaker_rejected = False
++
++    def _speaker_gate_buffer_audio(self):
++        """Current segment audio (16 kHz float32 on CPU) for speaker verification."""
++        try:
++            import torch
++
++            buffer = getattr(self.iterator, "buffer", None)
++            if buffer:
++                return torch.cat(list(buffer)).detach().cpu().numpy().astype("float32")
++        except Exception:  # noqa: BLE001
++            pass
++        try:
++            speech_buffer = self.iterator.speech_buffer()
++            return torch.cat(speech_buffer).detach().cpu().numpy().astype("float32")
++        except Exception:  # noqa: BLE001
++            return None
++
++    def _speaker_gate_check_audio(self, audio, label: str):
++        """Return (accepted, score) for a candidate speech segment."""
++        if self._speaker_gate is None:
++            return True, 1.0
++        try:
++            import numpy as np
++
++            ok, score = self._speaker_gate.verify(np.asarray(audio, dtype="float32"), self.sample_rate)
++        except Exception as exc:  # noqa: BLE001 - fail open
++            logger.warning("speaker gate check failed: %s", exc)
++            return True, 1.0
++        if ok:
++            logger.info("Speaker gate accepted (%s score=%.3f)", label, score)
++        else:
++            logger.info("Speaker gate rejected (%s score=%.3f < %.3f)",
++                        label, score, self._speaker_gate.threshold)
++        return ok, score
+ 
+     def _progressive_processing_pause(self, duration_ms: float) -> float:
+         base_pause = max(0.0, self.realtime_processing_pause)

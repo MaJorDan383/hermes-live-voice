@@ -4,6 +4,11 @@
 
 ### MaJorDan383 fork additions
 
+- Speaker-verification gate for barge-in/echo (`contrib/local-voice-voiceprint/`): ECAPA-TDNN
+  voiceprint enrollment (`enroll_voiceprint.py`), VAD suppressor patch that only lets enrolled
+  user speech produce `SpeechStartedEvent`/turns (rejects the TTS echo and other voices), lazy
+  pickup of a new enrollment.
+
 - **Mandatory prompt audit before prompts leave the voice model.** `continue_hermes_conversation`,
   `start_background_task` and `follow_up_background_task` accept an optional `confirmed: boolean`.
   A call without `confirmed=true` does NOT execute: the gateway returns
