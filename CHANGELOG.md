@@ -4,6 +4,14 @@
 
 ### MaJorDan383 fork additions
 
+- **Main-model parallel slot for the voice LLM.** Gateway publishes the focused Hermes session
+  id to the bridge web-tools helper (`/focused_session` → `state/focused_session.json`, cleared
+  on close); `bridge/main_slot.py` resolves the session's local main model across Unsloth Studio,
+  Strata and Hermes' managed llama.cpp runtime, and `llm_lease.py` routes chat to that model's
+  server (rewriting `model` + bearer) using its parallel slots instead of leasing a voice model.
+  Preload hook skips the voice lease when a main slot is available; cloud/unreachable mains fall
+  back to the leased voice model. Verified live on Studio (routed, no lease load) + cloud fallback.
+
 - **Delegation intent (direct vs refine vs small talk).** The prompt-audit gate now reads the
   user's latest transcript (voice final transcript or `text.input`): explicit commands like
   "send this to the main model" / "ask Hermes ..." / "start a background task" are forwarded

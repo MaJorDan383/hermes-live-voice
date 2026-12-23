@@ -200,6 +200,7 @@ export class LiveGatewaySession {
       const capabilities = await this.deps.hermes.assertRunsSupported(this.abort.signal);
       if (this.protocolVersion >= 4) {
         this.conversation = await this.resolveConversation(message.conversation ?? { mode: "unbound" });
+        await this.publishFocusedSession();
       }
       startupPhase = "realtime";
       const providerEvents: LiveModelEvent[] = [];
@@ -629,6 +630,20 @@ export class LiveGatewaySession {
         }
         return;
       }
+    }
+  }
+
+  private async publishFocusedSession(): Promise<void> {
+    const sessionId = this.conversation?.sessionId ?? null;
+    try {
+      await fetch(`http://127.0.0.1:${HERMES_WEB_TOOLS_PORT}/focused_session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch {
+      // Bridge web-tools helper down: the voice lease handles routing.
     }
   }
 
@@ -1616,6 +1631,16 @@ export class LiveGatewaySession {
   }
 
   private async performClose(): Promise<void> {
+    try {
+      await fetch(`http://127.0.0.1:${HERMES_WEB_TOOLS_PORT}/focused_session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: null }),
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch {
+      // Helper may already be closing.
+    }
     this.unsubscribeTasks?.();
     this.unsubscribeTasks = undefined;
     this.pendingTaskRecords.clear();

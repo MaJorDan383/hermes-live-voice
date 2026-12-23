@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("HERMES_LIVE_WEB_TOOLS_PORT", "1917"))
@@ -41,6 +42,7 @@ FETCH_CHAR_MAX = 4_000
 CALL_TIMEOUT_S = 25
 
 _CONCURRENCY = threading.Semaphore(2)
+_FOCUS_FILE = Path(__file__).resolve().parent / "state" / "focused_session.json"
 _STARTED = time.time()
 _state = {"ready": False, "error": None}
 _search_tool = None
@@ -173,6 +175,19 @@ def _do_fetch(url: str, char_limit: int) -> dict:
     return {"ok": True, "url": safe, "title": title, "content": content[: max(400, min(FETCH_CHAR_MAX, char_limit))]}
 
 
+def _save_focused_session(session_id):
+    try:
+        _FOCUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _FOCUS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"sessionId": session_id, "receivedAt": time.time()}), encoding="utf-8")
+        tmp.replace(_FOCUS_FILE)
+        _log(f"focused Hermes session -> {session_id!r}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _log(f"could not save focused session: {exc}")
+        return False
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -194,6 +209,12 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send(200, {"ok": True, "service": "hermes-web-tools", "ready": bool(_state["ready"]),
                              "error": _state["error"], "uptime": round(time.time() - _STARTED, 1)})
+        elif self.path == "/focused_session":
+            try:
+                data = json.loads(_FOCUS_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                data = {"sessionId": None}
+            self._send(200, data)
         else:
             self._send(404, {"ok": False, "error": "not_found"})
 
@@ -213,6 +234,16 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(body, dict):
             self._send(400, {"ok": False, "error": "invalid_json"})
+            return
+        if self.path == "/focused_session":
+            sid = body.get("sessionId")
+            if sid is not None and not isinstance(sid, str):
+                self._send(400, {"ok": False, "error": "sessionId must be a string or null"})
+                return
+            if isinstance(sid, str):
+                sid = sid.strip()[:240] or None
+            ok = _save_focused_session(sid)
+            self._send(200 if ok else 500, {"ok": ok, "sessionId": sid})
             return
         if self.path == "/search":
             query = _collapse(str(body.get("query") or ""))[:MAX_QUERY]
