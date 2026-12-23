@@ -130,6 +130,7 @@ export class LiveGatewaySession {
     { resolve: (value: Record<string, unknown>) => void; timer: NodeJS.Timeout }
   >();
   private mainChatSeq = 0;
+  private pendingPrompt: { tool: string; prompt: string; at: number } | undefined;
 
   constructor(
     private readonly client: ClientConnectionPort,
@@ -687,6 +688,12 @@ export class LiveGatewaySession {
             error: "No persisted Hermes conversation is selected for this voice session.",
           });
         }
+        const gate = this.confirmPromptGate(
+          "continue_hermes_conversation",
+          message,
+          booleanArg(call, "confirmed", false),
+        );
+        if (gate) return Promise.resolve(gate);
         const chatSession = this.deps.hermes.chatSession;
         if (!chatSession) {
           return Promise.resolve({ ok: false, error: "This Hermes installation cannot continue saved conversations." });
@@ -748,6 +755,8 @@ export class LiveGatewaySession {
           ? resourceKeysArg(call)
           : undefined;
         const input = recentContext ? `${message}\n\nRecent voice context:\n${recentContext}` : message;
+        const gate = this.confirmPromptGate("start_background_task", input, booleanArg(call, "confirmed", false));
+        if (gate) return Promise.resolve(gate);
         return this.runTaskOperation(() => this.deps.taskSupervisor.submit({
           ownerIdentity: this.sessionKey!,
           sessionKey: this.sessionKey!,
@@ -814,6 +823,8 @@ export class LiveGatewaySession {
         if (this.protocolVersion < 4 || !this.deps.taskSupervisor.followUp) {
           return Promise.resolve({ ok: false, error: "Task follow-ups require Hermes Live protocol v4." });
         }
+        const gate = this.confirmPromptGate("follow_up_background_task", message, booleanArg(call, "confirmed", false));
+        if (gate) return Promise.resolve(gate);
         return this.runTaskOperation(() => this.deps.taskSupervisor.followUp!({
           ownerIdentity: this.sessionKey!,
           ownerId: this.ownerId!,
@@ -882,6 +893,40 @@ export class LiveGatewaySession {
       default:
         return Promise.resolve({ ok: false, error: `Unknown hermes-live tool: ${call.name}` });
     }
+  }
+
+  private confirmPromptGate(
+    tool: string,
+    prompt: string,
+    confirmed: boolean,
+  ): Record<string, unknown> | undefined {
+    const pending = this.pendingPrompt;
+    if (
+      confirmed === true &&
+      pending &&
+      pending.tool === tool &&
+      pending.prompt === prompt &&
+      Date.now() - pending.at < 600_000
+    ) {
+      this.pendingPrompt = undefined;
+      return undefined;
+    }
+    this.pendingPrompt = { tool, prompt, at: Date.now() };
+    const shown = prompt.length > 300 ? `${prompt.slice(0, 300)}…` : prompt;
+    const confirmation_question =
+      tool === "start_background_task"
+        ? `I'm about to start a background task: "${shown}". Should I?`
+        : tool === "follow_up_background_task"
+          ? `I'm about to start a background follow-up task: "${shown}". Should I?`
+          : `I'm about to send this to the main model: "${shown}". Should I send it?`;
+    return {
+      ok: false,
+      needs_confirmation: true,
+      prompt_to_confirm: prompt,
+      confirmation_question,
+      instruction:
+        "Nothing was sent yet. Say confirmation_question exactly once and wait for the user's answer. Only after the user clearly says yes, call this same tool again with identical arguments plus confirmed=true. If the user says no or changes it, do not send it. Never set confirmed=true on your own.",
+    };
   }
 
   private async callHermesWebTools(path: string, payload: Record<string, unknown>) {
@@ -1548,6 +1593,7 @@ export class LiveGatewaySession {
     this.pendingNotifications.clear();
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
+    this.pendingPrompt = undefined;
     this.providerToolOperations.length = 0;
     for (const [id, pending] of [...this.pendingMainChat]) {
       clearTimeout(pending.timer);

@@ -28,3 +28,13 @@ prompt that make a small voice model narrate instead of calling tools. The local
 patches those rules to tool-first wording and a FINAL RULE that tool calls are mandatory when
 the Session Prompt requires them (and to use `web_search`/`web_fetch` for quick facts).
 Re-apply after any reinstall of `speech-to-speech`.
+
+
+## TTS and web-tools watchdog (local bridge)
+
+The local `run_serve.py` bridge also runs a 15 s watchdog that calls
+`spawn_voice_stack.ensure_zonos()` / `ensure_web_tools()` whenever ports 1919 / 1917
+are missing, and its `RealtimeService.handle_session_update` hook ensures both before
+the first turn so a plugin rewire that stops the ZONOS engine never leaves a voice
+session without TTS. `emotion_tts_proxy.py` still revives ZONOS on a TTS connection
+error and retries the request up to 8 times while the engine loads.

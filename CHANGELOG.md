@@ -4,6 +4,16 @@
 
 ### MaJorDan383 fork additions
 
+- **Mandatory prompt audit before prompts leave the voice model.** `continue_hermes_conversation`,
+  `start_background_task` and `follow_up_background_task` accept an optional `confirmed: boolean`.
+  A call without `confirmed=true` does NOT execute: the gateway returns
+  `{ok:false, needs_confirmation:true, prompt_to_confirm, confirmation_question, instruction}`, and the
+  voice instructions (gateway system prompt + pipeline FINAL RULE) make the model say
+  `confirmation_question` exactly once ("I'm about to send this to the main model: \"...\". Should I
+  send it?") and wait. Only after the user clearly agrees does the model call the same tool again with
+  the identical arguments plus `confirmed=true` (the gateway verifies tool+prompt match within 10 min).
+  If the user declines/changes it, nothing is sent. The prompt also asks the user what they want to do
+  at the start of a session.
 - Bound desktop chats (Hermes 1.0.8+): `continue_hermes_conversation` still tries Hermes API
   `/api/sessions/{id}/chat` first (works for `api_server`/`bot_room` sessions). When Hermes
   answers `409 permission_denied` for desktop-owned chats (`source: local|gui`), the gateway

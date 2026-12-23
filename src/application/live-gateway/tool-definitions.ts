@@ -19,6 +19,10 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
           type: "string",
           description: "The complete user request to append to the selected Hermes conversation.",
         },
+        confirmed: {
+          type: "boolean",
+          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
+        },
       },
       required: ["message"],
     },
@@ -49,6 +53,10 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
           items: { type: "string" },
           description:
             "Stable resources read or touched by the task, such as an absolute repository path or deployment target. Tasks sharing a key never overlap.",
+        },
+        confirmed: {
+          type: "boolean",
+          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
         },
       },
       required: ["message"],
@@ -99,6 +107,10 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         task_id: TASK_ID_SCHEMA,
         message: { type: "string", description: "The user's complete follow-up request." },
         title: { type: "string", description: "Optional short title for the follow-up task." },
+        confirmed: {
+          type: "boolean",
+          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
+        },
       },
       required: ["task_id", "message"],
     },

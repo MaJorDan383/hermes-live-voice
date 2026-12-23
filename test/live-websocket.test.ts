@@ -193,7 +193,7 @@ describe("live gateway WebSocket", () => {
 
     provider.emit({
       type: "tool_call",
-      call: { id: "continue_chat", name: "continue_hermes_conversation", args: { message: "What changed?" } },
+      call: { id: "continue_chat", name: "continue_hermes_conversation", args: { message: "What changed?", confirmed: true } },
     });
     await expect(provider.latest.toolResponses.wait()).resolves.toMatchObject({
       response: {
@@ -1886,7 +1886,7 @@ describe("transport, tool-call, and notification safety", () => {
       await waitUntil(() => responseCreates().length === 1);
       send(upstream!, { type: "response.created", response: { id: "fixture_delegation", status: "in_progress", conversation_id: "fixture_conversation" } });
       send(upstream!, { type: "response.function_call_arguments.done", response_id: "fixture_delegation", call_id: "fixture_task_call",
-        name: "start_background_task", arguments: JSON.stringify({ message: "Inspect the fixture repository" }) });
+        name: "start_background_task", arguments: JSON.stringify({ message: "Inspect the fixture repository", confirmed: true }) });
       send(upstream!, { type: "response.done", response: { id: "fixture_delegation", status: "completed", conversation_id: "fixture_conversation" } });
       const accepted = await client.messages.wait("task.accepted");
       await waitUntil(() => hermes.startCalls.length === 1 && responseCreates().length === 2);
@@ -2241,7 +2241,7 @@ function backgroundTaskCall(
   return {
     id,
     name: "start_background_task",
-    args: { message, ...extra },
+    args: { message, confirmed: true, ...extra },
   };
 }
 
