@@ -66,6 +66,13 @@ const MAX_TOOL_RESOURCE_KEYS = 8;
 const MAX_MAIN_CHAT_WAIT_MS = 120_000;
 const HERMES_WEB_TOOLS_PORT = Number(process.env.HERMES_LIVE_WEB_TOOLS_PORT || 1917);
 const MAX_WEB_TOOL_WAIT_MS = 28_000;
+const EXPLICIT_MAIN_CHAT_COMMAND =
+  /\b(?:send|pass|forward|give|tell|ask|bring|hand|relay)\b[^.!?]{0,70}\b(?:main\s+(?:model|chat|session)|hermes(?:\s+chat)?|chat\s+window|the\s+chat|this\s+chat)\b/iu;
+const EXPLICIT_BACKGROUND_COMMAND =
+  /\b(?:start|launch|kick\s+off|run|create|make|put|send|do|delegate|hand\s+off)\b[^.!?]{0,40}\b(?:background\s+task|background\s+work|in\s+the\s+background|as\s+a\s+task|to\s+hermes|delegate)\b/iu;
+const EXPLICIT_DELEGATE_COMMAND = /\b(?:delegate|work\s+in\s+the\s+background|keep\s+working\s+on)\b/iu;
+const USER_AFFIRMATION =
+  /^(?:yes+|yeah+|yep+|yup+|ok(?:ay)?|sure|go\s+ahead|do\s+it|send\s+it|send\s+that|please\s+do|confirm(?:ed)?|correct|that'?s\s+right|right(?:o)?|affirmative)\b[\s,!.?]*(?:please|go\s+ahead|send\s+it|do\s+it)?[\s!.?]*$/iu;
 
 export interface LiveGatewaySessionDeps {
   config: AppConfig;
@@ -131,6 +138,7 @@ export class LiveGatewaySession {
   >();
   private mainChatSeq = 0;
   private pendingPrompt: { tool: string; prompt: string; at: number } | undefined;
+  private lastUserTranscript = "";
 
   constructor(
     private readonly client: ClientConnectionPort,
@@ -507,6 +515,7 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
+        this.lastUserTranscript = message.text.slice(0, 4000);
         this.userSpeaking = false;
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true);
         return;
@@ -901,12 +910,36 @@ export class LiveGatewaySession {
     confirmed: boolean,
   ): Record<string, unknown> | undefined {
     const pending = this.pendingPrompt;
+    const last = (this.lastUserTranscript || "").trim();
+    // An explicit command from the user ("send this to the main model",
+    // "ask Hermes ...", "start a background task ...") is forwarded immediately
+    // without a read-back question.
+    const explicitBackground = tool === "start_background_task" || tool === "follow_up_background_task";
+    const explicitForward = explicitBackground
+      ? EXPLICIT_BACKGROUND_COMMAND.test(last) || EXPLICIT_DELEGATE_COMMAND.test(last)
+      : EXPLICIT_MAIN_CHAT_COMMAND.test(last);
+    if (explicitForward) {
+      this.pendingPrompt = undefined;
+      return undefined;
+    }
     if (
       confirmed === true &&
       pending &&
       pending.tool === tool &&
       pending.prompt === prompt &&
       Date.now() - pending.at < 600_000
+    ) {
+      this.pendingPrompt = undefined;
+      return undefined;
+    }
+    // The user answered the read-back question with a clear yes; execute even
+    // if the small model forgot confirmed=true on its retry.
+    if (
+      pending &&
+      pending.tool === tool &&
+      pending.prompt === prompt &&
+      Date.now() - pending.at < 600_000 &&
+      USER_AFFIRMATION.test(last)
     ) {
       this.pendingPrompt = undefined;
       return undefined;
@@ -1212,6 +1245,7 @@ export class LiveGatewaySession {
       if ((event.speaker ?? "assistant") === "user") {
         if (event.final) {
           this.userSpeaking = false;
+          this.lastUserTranscript = event.text.slice(0, 4000);
           this.scheduleNotificationFlush();
         } else if (this.deps.config.realtime.provider === "gemini") {
           this.userSpeaking = true;
@@ -1594,6 +1628,7 @@ export class LiveGatewaySession {
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
     this.pendingPrompt = undefined;
+    this.lastUserTranscript = "";
     this.providerToolOperations.length = 0;
     for (const [id, pending] of [...this.pendingMainChat]) {
       clearTimeout(pending.timer);

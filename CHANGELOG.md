@@ -4,6 +4,16 @@
 
 ### MaJorDan383 fork additions
 
+- **Delegation intent (direct vs refine vs small talk).** The prompt-audit gate now reads the
+  user's latest transcript (voice final transcript or `text.input`): explicit commands like
+  "send this to the main model" / "ask Hermes ..." / "start a background task" are forwarded
+  immediately (no read-back; `confirmed=true`), while an idea shared for refinement gets a
+  clarifying question + improved wording first, and small talk/facts answered directly without
+  asking whether to send. A clear spoken "yes" to the read-back also executes even if the small
+  model forgets `confirmed=true`. Verified live via gateway text.input: explicit send executed
+  immediately; refinement request was answered with a clarifying question (no forward); small
+  talk answered directly.
+
 - Speaker-verification gate for barge-in/echo (`contrib/local-voice-voiceprint/`): ECAPA-TDNN
   voiceprint enrollment (`enroll_voiceprint.py`), VAD suppressor patch that only lets enrolled
   user speech produce `SpeechStartedEvent`/turns (rejects the TTS echo and other voices), lazy

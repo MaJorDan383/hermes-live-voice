@@ -21,7 +21,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         },
         confirmed: {
           type: "boolean",
-          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
+          description: "Set true immediately when the user explicitly told you to send it (e.g. 'send this to the main model'), or after the user verbally confirmed the read-back prompt; omit on a non-explicit first call.",
         },
       },
       required: ["message"],
@@ -56,7 +56,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         },
         confirmed: {
           type: "boolean",
-          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
+          description: "Set true immediately when the user explicitly told you to send it (e.g. 'send this to the main model'), or after the user verbally confirmed the read-back prompt; omit on a non-explicit first call.",
         },
       },
       required: ["message"],
@@ -109,7 +109,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         title: { type: "string", description: "Optional short title for the follow-up task." },
         confirmed: {
           type: "boolean",
-          description: "Set true ONLY after the user verbally confirmed the exact prompt you read back; omit on the first call.",
+          description: "Set true immediately when the user explicitly told you to send it (e.g. 'send this to the main model'), or after the user verbally confirmed the read-back prompt; omit on a non-explicit first call.",
         },
       },
       required: ["task_id", "message"],
