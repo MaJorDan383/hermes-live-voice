@@ -5,6 +5,7 @@ import { errorToMessage } from "../../../domain/error-message.js";
 import type { RealtimeResponseTruncation } from "../../../domain/protocol/client-protocol.js";
 import type { AppConfig } from "../../../config.js";
 import { selectCompactOpenAIHermesLiveTools } from "../../../application/live-gateway/tool-definitions.js";
+import { ensureLocalStackUp } from "../../../local-stack-watchdog.js";
 import type {
   LiveModelAdapter,
   LiveModelCallbacks,
@@ -73,6 +74,9 @@ export class HuggingFaceRealtimeAdapter implements LiveModelAdapter {
   ) {}
 
   async connect(params: LiveModelConnectParams): Promise<LiveModelSession> {
+    // Local stack watchdog: if the self-hosted speech-to-speech server is not
+    // running (crashed/idle-killed), start it before attempting the WebSocket.
+    await ensureLocalStackUp({ local: { url: this.config.url } }, undefined, 20_000).catch(() => false);
     const deadline = Date.now() + this.connectTimeoutMs;
     for (;;) {
       const remainingMs = deadline - Date.now();

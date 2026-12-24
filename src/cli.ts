@@ -8,6 +8,7 @@ import { createLogger } from "./logger.js";
 import { HERMES_LIVE_PROTOCOL_VERSION } from "./protocol.js";
 import { buildReadinessReport } from "./readiness.js";
 import { startServer } from "./adapters/inbound/http/server.js";
+import { startLocalStackWatchdog } from "./local-stack-watchdog.js";
 import { LOCAL_FUNCTIONAL_PROVIDER_SMOKE_TIMEOUT_MS, runLiveProviderSmoke } from "./live-provider-smoke.js";
 import { errorToMessage } from "./domain/error-message.js";
 import { normalizeGatewayWebSocketUrl, runInteractiveTerminal, sanitizeTerminalText } from "./cli/terminal-session.js";
@@ -135,6 +136,7 @@ async function main(): Promise<void> {
     process.on("SIGTERM", onSigterm);
     try {
       server = await startServer({ config, logger, signal: startupAbort.signal });
+      if (command === "serve") startLocalStackWatchdog({ config, logger });
     } catch (error) {
       process.off("SIGINT", onSigint);
       process.off("SIGTERM", onSigterm);

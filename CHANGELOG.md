@@ -4,6 +4,15 @@
 
 ### MaJorDan383 fork additions
 
+- **Local voice stack self-heal (gateway watchdog).** The gateway now runs a 10 s loop checking
+  the local speech-to-speech (8765) and web-tools (1917) ports and launching
+  `spawn_voice_stack.py` via `pythonw` (hidden, detached) when either is down; before connecting a
+  local realtime session the HF adapter also ensures 8765 is up (start + wait up to 20 s) so
+  activation recovers from a dead pipeline instead of failing `session_start_failed`. ZONOS stays
+  per its idle-unload policy (starts on session.update/use). Verified: killed serve → watchdog
+  logged and revived 8765 in 18 s; killed serve then immediately started a live session → gateway
+  started the stack and returned `session.ready` in 14.8 s. New module `src/local-stack-watchdog.ts`.
+
 - **Proxy/voice-model optimizations + bug fixes.** `StudioLlmLease.ensure` fast path (≤1.5 s
   after a lease-owned request skips Studio health/status HTTP); `main_slot` caches parsed
   `config.yaml` by mtime and Studio status snapshot for 4 s (cloud-main resolves stop paying ~100 ms
