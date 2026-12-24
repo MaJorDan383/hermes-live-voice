@@ -2500,6 +2500,7 @@ var VoiceController = class {
       tasksOpen: false,
       voiceModel: "",
       voiceModels: [],
+      voiceEffective: null,
       voiceModelBusy: false
     });
     this.listen();
@@ -2610,11 +2611,11 @@ var VoiceController = class {
   async refreshVoiceModel() {
     const data = await this.voiceModelGet();
     if (data && Array.isArray(data.options) && data.options.length) {
-      this.update({ voiceModel: data.current?.model ?? "", voiceModels: data.options });
+      this.update({ voiceModel: data.current?.model ?? "", voiceModels: data.options, voiceEffective: data.effective ?? null });
     }
   }
   async setVoiceModel(model) {
-    if (!model || model === this.state.get().voiceModel) return;
+    if (!model || model === "__local_main__" || model === this.state.get().voiceModel) return;
     this.update({ voiceModelBusy: true });
     try {
       let data = null;
@@ -2632,12 +2633,16 @@ var VoiceController = class {
       }
       if (data?.ok === false) throw new Error(data.error || "switch failed");
       const current = data?.current?.model ?? model;
+      const effective = data?.effective ?? this.state.get().voiceEffective;
       this.update({
         voiceModel: current,
         voiceModels: data?.options ?? this.state.get().voiceModels,
+        voiceEffective: effective,
         voiceModelBusy: false
       });
-      this.notify("info", `Local voice model: ${current.split("/").pop()}`);
+      this.notify("info", effective?.mode === "main-slot"
+        ? `Fallback voice model: ${current.split("/").pop()} — current session uses Local (main)`
+        : `Local voice model: ${current.split("/").pop()}`);
     } catch (error) {
       this.update({ voiceModelBusy: false });
       this.notify("danger", errorText(error, "Could not switch the local voice model."));
@@ -2911,7 +2916,7 @@ function VoiceStrip({ voice }) {
   const modelPicker = hasPicker ? /* @__PURE__ */ jsxs("label", { title: "Local Unsloth model used for live voice when the main model is cloud-hosted", style: { display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: live ? "0" : "auto", opacity: 0.85 }, children: [
     view.voiceModelBusy ? "switching…" : "Voice model",
     /* @__PURE__ */ jsxs("span", { style: { position: "relative", display: "inline-flex", alignItems: "center" }, children: [
-      /* @__PURE__ */ jsx("select", { value: view.voiceModel ?? "", disabled: view.voiceModelBusy, onChange: (event) => void voice.setVoiceModel(event.target.value), style: { appearance: "none", WebkitAppearance: "none", MozAppearance: "none", colorScheme: "dark", background: "transparent", color: "inherit", border: 0, borderBottom: "1px solid color-mix(in srgb, currentColor 18%, transparent)", borderRadius: 0, padding: "0 0.85rem 0.05rem 0.1rem", fontSize: "0.75rem", lineHeight: 1.25, outline: "none", boxShadow: "none", maxWidth: "22ch", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap", cursor: "pointer", opacity: 0.85 }, children: voiceModels.map((item) => /* @__PURE__ */ jsx("option", { value: item.id, title: item.id, style: { background: "#18181b", color: "#ffffff" }, children: item.label || item.id }, item.id)) }),
+      /* @__PURE__ */ jsx("select", { value: view.voiceEffective?.mode === "main-slot" ? "__local_main__" : view.voiceModel ?? "", disabled: view.voiceModelBusy, onChange: (event) => void voice.setVoiceModel(event.target.value), style: { appearance: "none", WebkitAppearance: "none", MozAppearance: "none", colorScheme: "dark", background: "transparent", color: "inherit", border: 0, borderBottom: "1px solid color-mix(in srgb, currentColor 18%, transparent)", borderRadius: 0, padding: "0 0.85rem 0.05rem 0.1rem", fontSize: "0.75rem", lineHeight: 1.25, outline: "none", boxShadow: "none", maxWidth: "22ch", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap", cursor: "pointer", opacity: 0.85 }, children: (view.voiceEffective?.mode === "main-slot" ? [{ id: "__local_main__", label: "Local (main)", title: view.voiceEffective?.model || "Local (main)" }] : []).concat(voiceModels).map((item) => /* @__PURE__ */ jsx("option", { value: item.id, title: item.title || item.id, style: { background: "#18181b", color: "#ffffff" }, children: item.label || item.id }, item.id)) }),
       /* @__PURE__ */ jsx("span", { "aria-hidden": true, style: { position: "absolute", right: "0.2rem", top: "50%", transform: "translateY(-55%)", fontSize: "0.55rem", opacity: 0.45, pointerEvents: "none" }, children: "▾" })
     ] })
   ] }) : null;

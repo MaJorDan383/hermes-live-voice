@@ -279,6 +279,24 @@ def _unsloth_plugin_catalog() -> list[dict]:
     return out
 
 
+def _effective_info(cur: dict) -> dict:
+    """What the voice LLM will actually use right now (main-model slot vs leased model)."""
+    try:
+        import main_slot
+
+        target = main_slot.resolve_target()
+        if target:
+            return {
+                "mode": "main-slot",
+                "kind": target.get("kind"),
+                "model": target.get("model"),
+                "label": "Local (main)",
+            }
+    except Exception:
+        pass
+    return {"mode": "voice-model", "model": cur["model"]}
+
+
 def options_info() -> dict:
     """Current selection + selectable models mirroring the Unsloth plugin's catalogue.
 
@@ -295,7 +313,8 @@ def options_info() -> dict:
         ids = [o["id"] for o in catalog]
         if cur["model"] not in ids:
             catalog.insert(0, {"id": cur["model"], "label": cur["model"].split("/")[-1], "raw": cur["model"], "resident": False})
-        return {"current": cur, "options": catalog, "state_file": str(STATE_FILE), "source": "unsloth-plugin-catalog"}
+        return {"current": cur, "options": catalog, "state_file": str(STATE_FILE),
+                "source": "unsloth-plugin-catalog", "effective": _effective_info(cur)}
     is_chat = _chat_filter()
     inventory = _studio_local_inventory()
     inv = {e["id"]: e for e in inventory if isinstance(e, dict) and isinstance(e.get("id"), str)}
@@ -329,7 +348,8 @@ def options_info() -> dict:
         entry = inv.get(model_id) or {}
         label = str(entry.get("display_name") or model_id)
         options.append({"id": model_id, "label": label, "raw": model_id, "resident": model_id in loaded})
-    return {"current": cur, "options": options, "state_file": str(STATE_FILE), "source": "computed"}
+    return {"current": cur, "options": options, "state_file": str(STATE_FILE),
+            "source": "computed", "effective": _effective_info(cur)}
 
 
 if __name__ == "__main__":

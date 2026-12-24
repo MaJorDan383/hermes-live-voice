@@ -4,6 +4,12 @@
 
 ### MaJorDan383 fork additions
 
+- **Voice picker shows "Local (main)" when the voice LLM rides the main local model slot.** `/voice_model`
+  now returns `effective: {mode:"main-slot"|"voice-model", kind, model, label:"Local (main)"}`;
+  the composer picker selects a synthetic `Local (main)` option (tooltip shows the main model) while
+  the saved voice model remains as fallback and can still be changed; notice text clarifies
+  "Fallback voice model … current session uses Local (main)".
+
 - **Audit fixes: refusal wins, unicode-safe thinking filter, stale inventory, voiceprint preload.**
   Gateway prompt gate: a refusal ("no", "don't send this", "stop") now blocks both auto-forwarding
   explicit-looking commands inside the same sentence and any `confirmed=true` retry after the
