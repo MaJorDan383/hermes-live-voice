@@ -100,16 +100,30 @@ class SpeakerGate:
         denom = float(np.linalg.norm(emb) * np.linalg.norm(enrolled))
         return float(emb @ enrolled / denom) if denom > 0 else -1.0
 
-    def verify(self, audio, sample_rate: int = 16000) -> tuple[bool, float]:
+    def verify(
+        self,
+        audio,
+        sample_rate: int = 16000,
+        threshold: float | None = None,
+    ) -> tuple[bool, float]:
         audio_len = len(audio)
         if audio_len < int(MIN_AUDIO_SECONDS * sample_rate):
             return False, -1.0
+        limit = self.threshold if threshold is None else float(threshold)
         try:
             score = self.score(audio, sample_rate=sample_rate)
         except Exception as exc:  # noqa: BLE001 - never break the voice pipeline
             log.warning("speaker gate scoring failed: %s", exc)
             return True, 1.0  # fail open when the model hiccups
-        return bool(score >= self.threshold), score
+        return bool(score >= limit), score
+
+
+def is_enrolled() -> bool:
+    """True when the speaker gate is enabled and an enrollment file exists."""
+    flag = (os.environ.get("HERMES_SPEAKER_GATE") or "").strip().lower()
+    if flag in ("0", "false", "off", "no"):
+        return False
+    return Path(os.environ.get("HERMES_VOICEPRINT_PATH") or DEFAULT_EMBEDDING_PATH).is_file()
 
 
 def get_gate() -> SpeakerGate | None:

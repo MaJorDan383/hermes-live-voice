@@ -2609,6 +2609,14 @@ var VoiceController = class {
     return null;
   }
   async refreshVoiceModel() {
+    const snapshot = this.client.getSnapshot?.();
+    if (!LIVE_CONNECTIONS.has(snapshot?.connection)) {
+      // The composer picker is only meaningful while Live Voice is connected.
+      if (this.state.get().voiceModels.length || this.state.get().voiceModel) {
+        this.update({ voiceModel: "", voiceModels: [], voiceEffective: null });
+      }
+      return;
+    }
     const data = await this.voiceModelGet();
     if (data && Array.isArray(data.options) && data.options.length) {
       this.update({ voiceModel: data.current?.model ?? "", voiceModels: data.options, voiceEffective: data.effective ?? null });
@@ -2905,7 +2913,9 @@ function VoiceStrip({ voice }) {
   const live = LIVE_CONNECTIONS.has(snapshot.connection);
   const items = taskItems(snapshot);
   const voiceModels = view.voiceModels ?? [];
-  const hasPicker = voiceModels.length > 0;
+  // The picker belongs to an active live session. When the session stops,
+  // clear it from the composer even if a previous refresh still has options.
+  const hasPicker = live && voiceModels.length > 0;
   if (!live && !notice && !hasPicker) return null;
   const activeCount = snapshot.activeTasks.length;
   const unreadCount = items.filter((item) => item.notification).length;
