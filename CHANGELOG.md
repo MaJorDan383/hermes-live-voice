@@ -4,6 +4,17 @@
 
 ### MaJorDan383 fork additions
 
+- **Audit fixes: refusal wins, unicode-safe thinking filter, stale inventory, voiceprint preload.**
+  Gateway prompt gate: a refusal ("no", "don't send this", "stop") now blocks both auto-forwarding
+  explicit-looking commands inside the same sentence and any `confirmed=true` retry after the
+  read-back; multi-phrase affirmations ("yes, go ahead please") are accepted. Thinking filter
+  marker search uses case-insensitive regex on the original string (no `.lower()` index shift on
+  Unicode like `İ`). Studio local-inventory cache accepts a successful empty answer (no stale
+  model resurrection). Run-serve preloads the voiceprint speaker model in a background thread at
+  `session.update` (only when enrolled, no blocking `get_gate`). Watchdog respawn throttle 60 s
+  (prevents duplicate runner during slow cold starts). `voice_model.py` resolves `.env` without
+  `HERMES_HOME` via the bridge-path fallback.
+
 - **Local voice stack self-heal (gateway watchdog).** The gateway now runs a 10 s loop checking
   the local speech-to-speech (8765) and web-tools (1917) ports and launching
   `spawn_voice_stack.py` via `pythonw` (hidden, detached) when either is down; before connecting a

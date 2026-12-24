@@ -174,11 +174,17 @@ def _studio_base() -> str:
 
 
 def _studio_local_inventory() -> list:
-    """Studio's local model inventory, cached briefly (mirrors the Unsloth plugin)."""
+    """Studio's local model inventory, cached briefly (mirrors the Unsloth plugin).
+
+    A successful (even empty) answer replaces the cache; a failed poll falls back
+    to the last good snapshot on disk so an uninstalled-everything inventory does
+    not keep resurrecting stale models from memory.
+    """
     now = time.monotonic()
     with _INV_LOCK:
         if _INV_CACHE["at"] and (now - _INV_CACHE["at"]) < _INVENTORY_TTL_S:
             return list(_INV_CACHE["models"])
+    fetched = False
     models: list = []
     try:
         req = urllib.request.Request(_studio_base() + "/api/models/local",
@@ -187,9 +193,10 @@ def _studio_local_inventory() -> list:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         if isinstance(data, dict) and isinstance(data.get("models"), list):
             models = data["models"]
+            fetched = True
     except Exception:
-        models = []
-    if models:
+        fetched = False
+    if fetched:
         with _INV_LOCK:
             _INV_CACHE["at"] = now
             _INV_CACHE["models"] = models
@@ -198,16 +205,18 @@ def _studio_local_inventory() -> list:
             _CACHE_FILE.write_text(json.dumps(models, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
-    elif not _INV_CACHE["models"]:
-        # last good snapshot survives a Studio-down poll
-        try:
-            cached = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
-            if isinstance(cached, list):
-                models = cached
-        except Exception:
-            models = []
+        return list(models)
     with _INV_LOCK:
-        return list(_INV_CACHE["models"] or models)
+        cached = list(_INV_CACHE["models"])
+    if cached:
+        return cached
+    try:
+        cached = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(cached, list):
+            return cached
+    except Exception:
+        pass
+    return []
 
 
 def _chat_filter():

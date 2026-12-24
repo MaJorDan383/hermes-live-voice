@@ -36,13 +36,21 @@ _CLOSE_MARKERS = (
 _MAX_MARKER = max(len(m) for m in (*_OPEN_MARKERS, *_CLOSE_MARKERS))
 
 
-def _find_marker(text_lower: str, markers: tuple[str, ...]) -> tuple[int, int] | None:
-    best: tuple[int, int] | None = None
-    for marker in markers:
-        idx = text_lower.find(marker)
-        if idx != -1 and (best is None or idx < best[0]):
-            best = (idx, len(marker))
-    return best
+def _marker_pattern(markers: tuple[str, ...]) -> re.Pattern[str]:
+    # Longest first so the more specific marker wins when two share a prefix.
+    ordered = sorted(markers, key=len, reverse=True)
+    return re.compile("|".join(re.escape(marker) for marker in ordered), re.IGNORECASE)
+
+
+_OPEN_RE = _marker_pattern(_OPEN_MARKERS)
+_CLOSE_RE = _marker_pattern(_CLOSE_MARKERS)
+
+
+def _find_marker(text: str, pattern: re.Pattern[str]) -> tuple[int, int] | None:
+    match = pattern.search(text)
+    if match is None:
+        return None
+    return match.start(), match.end() - match.start()
 
 
 def _partial_prefix_len(text_lower: str, markers: tuple[str, ...]) -> int:
@@ -70,7 +78,7 @@ class ThinkStripper:
         while self._buf:
             lower = self._buf.lower()
             if self._in_think:
-                close = _find_marker(lower, _CLOSE_MARKERS)
+                close = _find_marker(self._buf, _CLOSE_RE)
                 if close is None:
                     # keep only a tail that might be a split closing marker
                     keep = _partial_prefix_len(lower, _CLOSE_MARKERS)
@@ -84,8 +92,8 @@ class ThinkStripper:
                 self._in_think = False
                 continue
             # Normal mode: look for an opening thinking marker or a stray close.
-            opening = _find_marker(lower, _OPEN_MARKERS)
-            closing = _find_marker(lower, _CLOSE_MARKERS)
+            opening = _find_marker(self._buf, _OPEN_RE)
+            closing = _find_marker(self._buf, _CLOSE_RE)
             if closing is not None and (opening is None or closing[0] < opening[0]):
                 # A closing tag without an opening tag (template hid the opener):
                 # drop everything up to and including it.

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 const WATCH_INTERVAL_MS = 10_000;
-const RESPAWN_MIN_GAP_MS = 20_000;
+const RESPAWN_MIN_GAP_MS = 60_000;
 const DEFAULT_PORTS = [8765, 1917];
 
 type WatchLogger = {

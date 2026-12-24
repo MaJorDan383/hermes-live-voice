@@ -44,7 +44,8 @@ def _studio_loaded() -> tuple[bool, list[str]]:
         key = os.environ.get("HERMES_CUSTOM_UNSLOTH_API_KEY", "").strip()
         if not key:
             try:
-                for line in (Path(os.environ.get("HERMES_HOME") or "") / ".env").read_text(
+                home = Path(os.environ.get("HERMES_HOME") or HERE.parents[2])
+                for line in (home / ".env").read_text(
                     encoding="utf-8", errors="replace"
                 ).splitlines():
                     if line.strip().startswith("HERMES_CUSTOM_UNSLOTH_API_KEY="):

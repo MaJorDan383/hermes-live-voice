@@ -72,7 +72,11 @@ const EXPLICIT_BACKGROUND_COMMAND =
   /\b(?:start|launch|kick\s+off|run|create|make|put|send|do|delegate|hand\s+off)\b[^.!?]{0,40}\b(?:background\s+task|background\s+work|in\s+the\s+background|as\s+a\s+task|to\s+hermes|delegate)\b/iu;
 const EXPLICIT_DELEGATE_COMMAND = /\b(?:delegate|work\s+in\s+the\s+background|keep\s+working\s+on)\b/iu;
 const USER_AFFIRMATION =
-  /^(?:yes+|yeah+|yep+|yup+|ok(?:ay)?|sure|go\s+ahead|do\s+it|send\s+it|send\s+that|please\s+do|confirm(?:ed)?|correct|that'?s\s+right|right(?:o)?|affirmative)\b[\s,!.?]*(?:please|go\s+ahead|send\s+it|do\s+it)?[\s!.?]*$/iu;
+  /^(?:yes+|yeah+|yep+|yup+|ok(?:ay)?|sure|go\s+ahead|do\s+it|send\s+it|send\s+that|please\s+do|confirm(?:ed)?|correct|that'?s\s+right|right(?:o)?|affirmative)(?:[\s,!.?]+(?:yes+|please|go\s+ahead|do\s+it|send\s+it|send\s+that|confirm(?:ed)?))*[\s!.?]*$/iu;
+const USER_REFUSAL_STRICT =
+  /^\s*(?:no+|nope+|nah|negative|not\s+now|no\s+thanks|never\s*mind|cancel|stop|abort|hold\s+(?:on|off)|wait)\b(?!\s*(?:worries?|problem|need|rush)\b)/iu;
+const NEGATED_SEND =
+  /\b(?:don'?t|do\s+not|never|shouldn'?t|must\s+not|stop(?:\s+(?:sending|starting))?|not\s+to)\s+(?:\w+\s+){0,3}(?:send|forward|pass|ask|tell|share|submit|run|start|do)\b/iu;
 
 export interface LiveGatewaySessionDeps {
   config: AppConfig;
@@ -926,13 +930,32 @@ export class LiveGatewaySession {
   ): Record<string, unknown> | undefined {
     const pending = this.pendingPrompt;
     const last = (this.lastUserTranscript || "").trim();
+    // A refusal ("no", "don't send this") always wins over explicit-sounding
+    // words inside the same sentence ("no, don't send this to the main model").
+    const refused = USER_REFUSAL_STRICT.test(last) || NEGATED_SEND.test(last);
+    if (
+      refused &&
+      pending &&
+      pending.tool === tool &&
+      pending.prompt === prompt &&
+      Date.now() - pending.at < 600_000
+    ) {
+      this.pendingPrompt = undefined;
+      return {
+        ok: false,
+        cancelled: true,
+        error: "The user declined this prompt. Do not send it or call this tool again for this request.",
+      };
+    }
     // An explicit command from the user ("send this to the main model",
     // "ask Hermes ...", "start a background task ...") is forwarded immediately
     // without a read-back question.
     const explicitBackground = tool === "start_background_task" || tool === "follow_up_background_task";
-    const explicitForward = explicitBackground
-      ? EXPLICIT_BACKGROUND_COMMAND.test(last) || EXPLICIT_DELEGATE_COMMAND.test(last)
-      : EXPLICIT_MAIN_CHAT_COMMAND.test(last);
+    const explicitForward =
+      !refused &&
+      (explicitBackground
+        ? EXPLICIT_BACKGROUND_COMMAND.test(last) || EXPLICIT_DELEGATE_COMMAND.test(last)
+        : EXPLICIT_MAIN_CHAT_COMMAND.test(last));
     if (explicitForward) {
       this.pendingPrompt = undefined;
       return undefined;
