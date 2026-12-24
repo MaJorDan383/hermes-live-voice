@@ -4,6 +4,16 @@
 
 ### MaJorDan383 fork additions
 
+- **Python half on the new Hermes plugin SDK (`hermes_sdk`).** `plugins/hermes-live/__init__.py` now
+  exports a `Plugin()` with `@plugin.tool` (`hermes_live_status`, typed `ToolParams` fields
+  preserving probe/include_readiness/timeout_ms descriptions + bounds) and `@plugin.command`
+  (`hermes-live`), replacing the deprecated `register(ctx)` / `ctx.register_tool` /
+  `ctx.register_command`. Passes `hermes plugins validate --require-sdk`, `hermes plugins manifest
+  --check`, `hermes plugins doctor`, the TestHost tool/command + validation checks, and the
+  manifest contract test. Other local plugins stay native where the SDK does not cover their
+  writes (unsloth/strata write global provider config; zonos3-tts is a large native speech/hooks
+  provider). Loads on the next gateway reload.
+
 - **Voice picker shows "Local (main)" when the voice LLM rides the main local model slot.** `/voice_model`
   now returns `effective: {mode:"main-slot"|"voice-model", kind, model, label:"Local (main)"}`;
   the composer picker selects a synthetic `Local (main)` option (tooltip shows the main model) while

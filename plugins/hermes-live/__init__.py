@@ -10,7 +10,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from . import schemas, tools
+from pydantic import Field
+
+from hermes_sdk import CommandContext, Plugin, ToolParams
+
+from . import tools
 
 
 @dataclass(frozen=True)
@@ -29,28 +33,40 @@ def get_gateway_info() -> dict[str, Any]:
     return HermesLiveGateway(url=_gateway_url()).as_dict()
 
 
-def register(ctx: Any) -> None:
-    """Register hermes-live discovery tools with Hermes."""
-    ctx.register_tool(
-        name="hermes_live_status",
-        toolset="hermes-live",
-        schema=schemas.HERMES_LIVE_STATUS,
-        handler=tools.gateway_status,
-        description="Inspect the configured hermes-live realtime voice gateway.",
+class _StatusArgs(ToolParams):
+    probe: bool = Field(default=True, description="Whether to make HTTP requests to the gateway. Defaults to true.")
+    include_readiness: bool = Field(
+        default=False,
+        description="Whether to call /ready in addition to /health and /v1/capabilities.",
+    )
+    timeout_ms: int = Field(
+        default=2000,
+        ge=100,
+        le=10000,
+        description="HTTP probe timeout in milliseconds. Defaults to 2000.",
     )
 
-    if hasattr(ctx, "register_command"):
-        ctx.register_command(
-            "hermes-live",
-            _slash_command,
-            description="Show hermes-live gateway status and connection details.",
-        )
+
+plugin = Plugin()
 
 
-def _slash_command(raw_args: str = "") -> str:
+@plugin.tool(toolset="hermes-live", summary="Inspect the configured hermes-live realtime voice gateway.")
+def hermes_live_status(args: _StatusArgs) -> str:
+    """Inspect the configured hermes-live realtime voice gateway. Use this when the user asks whether realtime voice is installed, where the gateway is listening, or whether the gateway is ready."""
+    return tools.gateway_status(
+        {
+            "probe": args.probe,
+            "include_readiness": args.include_readiness,
+            "timeout_ms": args.timeout_ms,
+        }
+    )
+
+
+@plugin.command("hermes-live", description="Show hermes-live gateway status and connection details.")
+def _slash_command(ctx: CommandContext, raw_args: str = "") -> str:
+    del ctx
     include_readiness = "ready" in raw_args.split()
     return tools.gateway_status({"include_readiness": include_readiness})
-
 
 def _gateway_url() -> str:
     return tools.configured_gateway_url()
