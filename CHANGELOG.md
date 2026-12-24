@@ -4,6 +4,13 @@
 
 ### MaJorDan383 fork additions
 
+- **Fix "invalid client message" on session start (2026-12-24).** Desktop `plugin.js` sent
+  `session.start` with a `features: ["main_chat_relay"]` field, but gateway protocol v6
+  `SessionStartMessageSchema` is `.strict()` and rejects unknown keys, so every activation failed
+  with `client_message_failed: Invalid client message. Check its type and fields.` The extra field
+  was removed (installed + fork); `node --check` passes. Main-chat relay still works because the
+  gateway handles it server-side per session protocol, not via this client hint.
+
 - **Python half on the new Hermes plugin SDK (`hermes_sdk`).** `plugins/hermes-live/__init__.py` now
   exports a `Plugin()` with `@plugin.tool` (`hermes_live_status`, typed `ToolParams` fields
   preserving probe/include_readiness/timeout_ms descriptions + bounds) and `@plugin.command`

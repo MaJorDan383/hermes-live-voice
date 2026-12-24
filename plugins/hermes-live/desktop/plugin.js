@@ -269,8 +269,7 @@ var HermesLiveClient = class {
             protocolVersion: HERMES_LIVE_PROTOCOL_VERSION,
             ...this.profileId ? { profileId: this.profileId } : {},
             ...this.userLabel ? { userLabel: this.userLabel } : {},
-            conversation,
-            features: ["main_chat_relay"]
+            conversation
           });
         } catch (error) {
           failStartup(error, "session_start_send_failed");
