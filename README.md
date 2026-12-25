@@ -55,10 +55,17 @@ Local voice runs [Hugging Face speech-to-speech](https://github.com/huggingface/
 
 ## Local voice stack (fork additions)
 
-This fork adds a fully local voice path on Windows/CUDA — no cloud provider anywhere
-in the loop. The gateway (`:8788`) talks to a local speech-to-speech pipeline
+This fork adds a fully local voice path — no cloud provider anywhere in the
+loop. The gateway (`:8788`) talks to a local speech-to-speech pipeline
 (`:8765`), whose TTS goes through an emotion proxy (`:1918`) to ZONOS3-Mini
 (`:1919`). Each piece lives in `contrib/`:
+
+The stack runs on Windows, Linux, and macOS. Paths resolve from `$HERMES_HOME`
+(default `~/AppData/Local/hermes` on Windows, `~/.hermes` elsewhere), venv
+interpreters are probed under both `Scripts/` and `bin/`, and the server
+binaries come from `$ZONOS_SERVER` / `$VOICE_LLAMA_EXE` / `$HERMES_LIVE_CLI`
+when set. Start it with `start_voice_stack.ps1` (Windows) or
+`start_voice_stack.sh` (Linux/macOS) in `contrib/local-voice-zonos-idle-unload/`.
 
 - **LLM lease proxy** (`local-voice-lease-proxy/`, `:18436`) — routes the pipeline's
   Chat Completions calls to Unsloth Studio (auto-switch loads the selected voice

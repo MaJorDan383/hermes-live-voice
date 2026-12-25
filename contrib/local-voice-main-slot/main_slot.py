@@ -36,7 +36,9 @@ log.setLevel(logging.INFO)
 
 BRIDGE = Path(__file__).resolve().parent
 FOCUS_FILE = BRIDGE / "state" / "focused_session.json"
-_HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / "AppData" / "Local" / "hermes"))
+_HERMES_HOME = Path(os.environ.get("HERMES_HOME") or (
+    Path.home() / "AppData" / "Local" / "hermes" if os.name == "nt"
+    else Path.home() / ".hermes"))
 _HERMES_BASE = "http://127.0.0.1:8642"  # overridden from config.env below
 STUDIO_BASE = os.environ.get("VOICE_LLM_STUDIO_URL", "http://127.0.0.1:8888").rstrip("/")
 OWN_STUDIO_MODEL = os.environ.get(

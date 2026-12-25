@@ -43,9 +43,12 @@ import plugin_glue  # noqa: E402
 import emotion_tts_proxy  # noqa: E402
 import llm_lease  # noqa: E402
 
+HERMES_HOME = pathlib.Path(os.environ.get("HERMES_HOME") or (
+    pathlib.Path.home() / "AppData" / "Local" / "hermes" if os.name == "nt"
+    else pathlib.Path.home() / ".hermes"))
 SCRATCH = pathlib.Path(os.environ.get(
     "HERMES_LIVE_VOICE_TMP",
-    r"C:\Users\MaJor\AppData\Local\hermes\cache\scratch\voice_bridge"))
+    str(HERMES_HOME / "cache" / "scratch" / "voice_bridge")))
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 ZONOS_URL = os.environ.get("ZONOS_URL", "http://127.0.0.1:1919")
@@ -78,7 +81,9 @@ def _strata_key() -> str:
     key = os.environ.get("STRATA_API_KEY", "").strip()
     if key:
         return key
-    env = pathlib.Path(r"C:\Users\MaJor\AppData\Local\hermes\.env")
+    env = HERMES_HOME / ".env"
+    if not env.is_file():
+        raise SystemExit("STRATA_API_KEY not found (environment or hermes .env)")
     for line in env.read_text(encoding="utf-8", errors="ignore").splitlines():
         if line.startswith("STRATA_API_KEY="):
             return line.split("=", 1)[1].strip().strip('"').strip("'")

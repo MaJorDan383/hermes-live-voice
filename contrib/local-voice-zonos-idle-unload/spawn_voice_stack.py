@@ -17,24 +17,82 @@ Re-used pieces are skipped when their port already answers.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
 
-HERMES_HOME = pathlib.Path(r"C:\Users\MaJor\AppData\Local\hermes")
+_IS_WIN = os.name == "nt"
+
+
+def _default_hermes_home() -> pathlib.Path:
+    if _IS_WIN:
+        return pathlib.Path.home() / "AppData" / "Local" / "hermes"
+    return pathlib.Path.home() / ".hermes"
+
+
+HERMES_HOME = pathlib.Path(os.environ.get("HERMES_HOME") or _default_hermes_home())
 BRIDGE = HERMES_HOME / "hermes-live" / "local-voice" / "bridge"
 LOGS = HERMES_HOME / "cache" / "scratch" / "voice_bridge"
-VENV_PY = HERMES_HOME / "hermes-live" / "local-voice" / ".venv" / "Scripts" / "python.exe"
-ZONOS = pathlib.Path(r"C:\Users\MaJor\Github\ZONOS3-Mini\servers\ggml\build-cuda\zonos3-server.exe")
+
+
+def _venv_python(venv_root: pathlib.Path) -> pathlib.Path:
+    """The venv's interpreter: ``Scripts`` on Windows, ``bin`` elsewhere."""
+    for rel in ("Scripts/python.exe", "Scripts/python", "bin/python", "bin/python3"):
+        cand = venv_root / rel
+        if cand.is_file():
+            return cand
+    return venv_root / ("Scripts/python.exe" if _IS_WIN else "bin/python")
+
+
+VENV_PY = _venv_python(HERMES_HOME / "hermes-live" / "local-voice" / ".venv")
 MODEL_DIR = HERMES_HOME / "models" / "zonos3-mini"
-NODE = pathlib.Path(r"C:\Program Files\nodejs\node.exe")
-LIVE_CLI = pathlib.Path(r"C:\Users\MaJor\AppData\Roaming\npm\node_modules\hermes-live-voice\dist\cli.js")
-STATE_LOCK = pathlib.Path.home() / ".hermes" / "hermes-live" / "tasks-v1.json.lock"
+
+
+def _zonos_server() -> pathlib.Path:
+    """The built zonos3-server: ``$ZONOS_SERVER`` wins, else the checkout builds."""
+    env = os.environ.get("ZONOS_SERVER")
+    if env:
+        return pathlib.Path(env)
+    name = "zonos3-server.exe" if _IS_WIN else "zonos3-server"
+    base = pathlib.Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml"
+    for d in ("build-cuda", "build-linux", "build-metal"):
+        if (base / d / name).is_file():
+            return base / d / name
+    return base / ("build-cuda" if _IS_WIN else "build-metal") / name
+
+
+ZONOS = _zonos_server()
+NODE = shutil.which("node") or (
+    r"C:\Program Files\nodejs\node.exe" if _IS_WIN else "node")
+
+
+def _live_cli() -> pathlib.Path:
+    """The installed hermes-live-voice CLI entry point."""
+    env = os.environ.get("HERMES_LIVE_CLI")
+    if env:
+        return pathlib.Path(env)
+    home = pathlib.Path.home()
+    if _IS_WIN:
+        return home / "AppData" / "Roaming" / "npm" / "node_modules" / \
+            "hermes-live-voice" / "dist" / "cli.js"
+    for cand in (home / ".npm-global" / "lib" / "node_modules" / "hermes-live-voice",
+                 pathlib.Path("/usr/local/lib/node_modules/hermes-live-voice"),
+                 home / ".local" / "lib" / "node_modules" / "hermes-live-voice"):
+        if (cand / "dist" / "cli.js").is_file():
+            return cand / "dist" / "cli.js"
+    return home / ".npm-global" / "lib" / "node_modules" / \
+        "hermes-live-voice" / "dist" / "cli.js"
+
+
+LIVE_CLI = _live_cli()
+STATE_LOCK = HERMES_HOME / "hermes-live" / "tasks-v1.json.lock"
 LAUNCHER_LOG = LOGS / "stack_launcher.log"
 WEB_TOOLS_PORT = 1917
 WEB_TOOLS_SCRIPT = BRIDGE / "hermes_web_tools_server.py"
@@ -42,6 +100,11 @@ _APPS_DIR = pathlib.Path(r"C:\Program Files\WindowsApps")
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+
+def _hidden_run_kwargs() -> dict:
+    """``creationflags`` to keep a probe from flashing a console (Windows only)."""
+    return {"creationflags": CREATE_NO_WINDOW} if _IS_WIN else {}
 
 _ZONOS_LOCK = threading.Lock()
 _ZONOS_LAST_SPAWN = 0.0
@@ -87,11 +150,20 @@ def _spawn(name: str, argv: list[str], cwd: pathlib.Path, log_name: str,
            extra_env: dict | None = None) -> subprocess.Popen:
     logf = open(LOGS / log_name, "ab")
     try:
-        proc = subprocess.Popen(
-            argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=logf,
-            stderr=subprocess.STDOUT, env=_clean_env(extra_env),
-            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-            close_fds=True)
+        if _IS_WIN:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=logf,
+                stderr=subprocess.STDOUT, env=_clean_env(extra_env),
+                creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                close_fds=True)
+        else:
+            # A new session detaches from the caller's terminal, so the stack
+            # survives its death -- the Unix analogue of CREATE_NO_WINDOW +
+            # a fresh process group.
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=logf,
+                stderr=subprocess.STDOUT, env=_clean_env(extra_env),
+                start_new_session=True, close_fds=True)
     finally:
         logf.close()
     _note(f"started {name} pid={proc.pid}")
@@ -272,7 +344,14 @@ def zonos_idle_tick() -> bool:
 
 
 def _hermes_agent_payload() -> pathlib.Path | None:
-    """Newest Hermes agent payload directory inside the installed app package."""
+    """Newest Hermes agent payload directory inside the installed app package.
+
+    Windows-only: the MSIX desktop app bundles the agent under ``WindowsApps``.
+    On Linux/macOS there is no such bundle -- the web-tools runtime below falls
+    back to the Hermes venv's site-packages instead.
+    """
+    if not _IS_WIN:
+        return None
     try:
         found = sorted(_APPS_DIR.glob("NousResearchInc.HermesAgent_*/app/resources/agent-payload/hermes-agent"),
                        key=lambda p: p.stat().st_mtime, reverse=True)
@@ -281,26 +360,47 @@ def _hermes_agent_payload() -> pathlib.Path | None:
     return found[0] if found else None
 
 
+def _venv_site_packages(python: pathlib.Path) -> pathlib.Path | None:
+    """The ``site-packages`` of the venv *python* lives in (Unix layout)."""
+    try:
+        sites = sorted((python.parent.parent / "lib").glob("python*/site-packages"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    return sites[0] if sites else None
+
+
 def _hermes_web_tools_runtime() -> tuple[str, str] | None:
-    """(python.exe, agent payload dir) able to import Hermes' web tools."""
+    """(python, import root) able to import Hermes' web tools."""
     global _WEBTOOLS_RUNTIME
     if _WEBTOOLS_RUNTIME is not None:
         return _WEBTOOLS_RUNTIME
     payload = _hermes_agent_payload()
-    if payload is None:
-        return None
-    candidates = sorted(HERMES_HOME.glob("installs/*/environments/*/venv/Scripts/python.exe"),
-                        key=lambda p: p.stat().st_mtime, reverse=True)
-    for python in candidates[:6]:
+    candidates: list[tuple[pathlib.Path, pathlib.Path]] = []
+    if payload is not None:
+        candidates = sorted(
+            [(p, payload) for p in HERMES_HOME.glob(
+                "installs/*/environments/*/venv/Scripts/python.exe")],
+            key=lambda t: t[0].stat().st_mtime, reverse=True)
+    else:
+        # Unix: the Hermes venv's site-packages holds the agent package.
+        for pattern in ("installs/*/environments/*/venv/bin/python",
+                        "installs/*/environments/*/venv/bin/python3"):
+            for python in HERMES_HOME.glob(pattern):
+                root = _venv_site_packages(python)
+                if root is not None:
+                    candidates.append((python, root))
+        candidates.sort(key=lambda t: t[0].stat().st_mtime, reverse=True)
+    for python, root in candidates[:6]:
         try:
-            env = _clean_env({"PYTHONPATH": str(payload), "PYTHONUTF8": "1",
+            env = _clean_env({"PYTHONPATH": str(root), "PYTHONUTF8": "1",
                               "PYTHONIOENCODING": "utf-8"})
             probe = subprocess.run([str(python), "-c",
                                     "from tools.web_tools import web_search_tool, web_extract_tool"],
                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=90, creationflags=CREATE_NO_WINDOW)
+                                   stderr=subprocess.DEVNULL, timeout=90, **_hidden_run_kwargs())
             if probe.returncode == 0:
-                _WEBTOOLS_RUNTIME = (str(python), str(payload))
+                _WEBTOOLS_RUNTIME = (str(python), str(root))
                 return _WEBTOOLS_RUNTIME
         except Exception:  # noqa: BLE001 - try the next interpreter
             continue
@@ -336,8 +436,54 @@ def ensure_web_tools(wait_s: float = 25.0) -> bool:
         return False
 
 
+_RUNNER_LOCK = BRIDGE / "stack-runner.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    ctypes.windll.kernel32.CloseHandle(handle)
+    return True
+
+
+def _acquire_runner_lock() -> bool:
+    """One launcher at a time. The launcher is short-lived; a stale PID file
+    is recycled only when that PID is no longer running."""
+    for _ in range(4):
+        try:
+            fd = os.open(_RUNNER_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                pid = int(_RUNNER_LOCK.read_text(encoding="utf-8").strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if _pid_alive(pid):
+                return False
+            try:
+                _RUNNER_LOCK.unlink()
+            except OSError:
+                pass
+            continue
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.close(fd)
+        return True
+    return False
+
+
 def main() -> int:
     LOGS.mkdir(parents=True, exist_ok=True)
+    if not _acquire_runner_lock():
+        _note("stack runner already active; exiting")
+        return 0
     ensure_web_tools()
 
     if not _port_open(8765):
@@ -356,7 +502,7 @@ def main() -> int:
                                cwd=str(HERMES_HOME / "hermes-live"),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=30,
-                               env=_clean_env(), creationflags=CREATE_NO_WINDOW)
+                               env=_clean_env(), **_hidden_run_kwargs())
                 _note("cleared stale hermes-live task store lock")
             except Exception as exc:  # noqa: BLE001 - gateway still starts, may refuse
                 _note(f"task lock unlock failed: {exc}")

@@ -64,16 +64,31 @@ import voice_settings
 log = logging.getLogger("llm_lease")
 
 HERMES_HOME = pathlib.Path(os.environ.get(
-    "HERMES_HOME", r"C:\Users\MaJor\AppData\Local\hermes"))
+    "HERMES_HOME",
+    str(pathlib.Path.home() / "AppData" / "Local" / "hermes" if os.name == "nt"
+        else pathlib.Path.home() / ".hermes")))
 BACKEND = os.environ.get("VOICE_LLM_BACKEND", "unsloth").strip().lower()
 _VARIANTLESS_OK: set[str] = set()
 
 USE_STUDIO = BACKEND in ("unsloth", "studio")
 
 # -- direct llama-server -----------------------------------------------------
-LLAMA_EXE = pathlib.Path(os.environ.get(
-    "VOICE_LLAMA_EXE",
-    str(pathlib.Path.home() / ".unsloth/llama.cpp/build/bin/Release/llama-server.exe")))
+def _llama_exe() -> pathlib.Path:
+    """Unsloth's llama.cpp build: MSVC ``Release`` layout on Windows, plain
+    ``bin`` layout on Linux/macOS. ``$VOICE_LLAMA_EXE`` wins."""
+    env = os.environ.get("VOICE_LLAMA_EXE")
+    if env:
+        return pathlib.Path(env)
+    root = pathlib.Path.home() / ".unsloth" / "llama.cpp"
+    candidates = [root / "build" / "bin" / "Release" / "llama-server.exe",
+                  root / "build" / "bin" / "llama-server"]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
+
+
+LLAMA_EXE = _llama_exe()
 LLAMA_GGUF = pathlib.Path(os.environ.get(
     "VOICE_LLAMA_GGUF",
     str(HERMES_HOME / "hermes-live/local-voice/models/Qwen3.5-4B-Q4_K_M.gguf")))
