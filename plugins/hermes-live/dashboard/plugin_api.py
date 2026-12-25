@@ -492,7 +492,7 @@ VOICE_MODEL_URL = "http://127.0.0.1:1917/voice_model"
 async def voice_model_get() -> dict[str, Any]:
     """Local Unsloth voice-model choice (fallback when the main model is cloud)."""
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0), trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=2.0), trust_env=False) as client:
             r = await client.get(VOICE_MODEL_URL, headers={"Accept": "application/json"})
             data = r.json() if r.status_code == 200 else {}
         if isinstance(data, dict) and data.get("options"):
@@ -524,7 +524,7 @@ async def voice_model_post(request: Request) -> dict[str, Any]:
         if isinstance(body.get("ctx"), (int, float)):
             safe["ctx"] = int(body["ctx"])
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=1.0), trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=2.0), trust_env=False) as client:
             r = await client.post(VOICE_MODEL_URL, json=safe, headers={"Accept": "application/json"})
             data = r.json() if r.status_code == 200 else {"ok": False, "error": f"bridge HTTP {r.status_code}"}
         return data if isinstance(data, dict) else {"ok": False, "error": "bad bridge response"}

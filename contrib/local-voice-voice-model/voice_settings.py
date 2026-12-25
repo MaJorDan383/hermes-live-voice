@@ -416,6 +416,8 @@ def _server_label(server: dict) -> str:
 _OPENAI_COMPAT_ENV = "VOICE_LLM_OPENAI_ENDPOINTS"  # "http://host:port[/v1]|model@url|..."
 _DISC_CACHE: dict = {"at": 0.0, "servers": []}
 _DISC_LOCK = threading.Lock()
+_DISC_NEG_CACHE: dict = {"at": 0.0, "origins": []}   # origins with no models, retried after _DISC_NEG_TTL_S
+_DISC_NEG_TTL_S = 15.0
 _DISC_TTL_S = 10.0
 
 _KNOWN_LOCAL_PORTS = (
@@ -458,7 +460,7 @@ def _env_endpoints() -> list[dict]:
     return out
 
 
-def _probe_openai_models(base: str, key: str, timeout: float = 1.2) -> list[str]:
+def _probe_openai_models(base: str, key: str, timeout: float = 0.7) -> list[str]:
     req = urllib.request.Request(base + "/models")
     if key:
         req.add_header("Authorization", f"Bearer {key}")
@@ -469,6 +471,36 @@ def _probe_openai_models(base: str, key: str, timeout: float = 1.2) -> list[str]
                 if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id")]
     except Exception:
         return []
+
+
+def _probe_batch(jobs: list[tuple[str, str, str, str]]) -> list[dict]:
+    """jobs: (origin, base, key, fixed_model) — probed in parallel, negatives cached."""
+    if threading.active_count() > 4:
+        # already racing; sequential is fine and keeps the stack depth small
+        out = []
+        for origin, base, key, fixed in jobs:
+            ids = ([fixed] if fixed else _probe_openai_models(base, key))
+            if ids:
+                out.append({"kind": "openai-compat", "origin": origin, "base": base,
+                            "key": key, "fixed_model": fixed, "models": ids})
+        return out
+    import concurrent.futures
+    results: dict[str, list[str]] = {}
+
+    def one(job):
+        origin, base, key, fixed = job
+        return origin, ([fixed] if fixed else _probe_openai_models(base, key))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for origin, ids in pool.map(one, jobs):
+            results[origin] = ids
+    out = []
+    for origin, base, key, fixed in jobs:
+        ids = results.get(origin, [])
+        if ids:
+            out.append({"kind": "openai-compat", "origin": origin, "base": base,
+                        "key": key, "fixed_model": fixed, "models": ids})
+    return out
 
 
 def discover_openai_compatible_servers(force: bool = False) -> list[dict]:
@@ -482,27 +514,36 @@ def discover_openai_compatible_servers(force: bool = False) -> list[dict]:
     with _DISC_LOCK:
         if not force and _DISC_CACHE["at"] and (now - _DISC_CACHE["at"]) < _DISC_TTL_S:
             return list(_DISC_CACHE["servers"])
-    servers: list[dict] = []
-    seen: set[str] = set()
+        neg_at, neg_origins = _DISC_NEG_CACHE["at"], set(_DISC_NEG_CACHE["origins"])
+    jobs: list[tuple[str, str, str, str]] = []
     for ep in _env_endpoints():
-        ids = ([ep["fixed_model"]] if ep["fixed_model"]
-               else _probe_openai_models(ep["base"], ep["key"]))
-        if ids:
-            servers.append({**ep, "models": ids})
-            seen.add(ep["origin"])
+        jobs.append((ep["origin"], ep["base"], ep["key"], ep["fixed_model"]))
     for _label, port in _KNOWN_LOCAL_PORTS:
         origin = f"http://127.0.0.1:{port}"
-        if origin in seen:
+        if origin in {j[0] for j in jobs}:
             continue
-        ids = _probe_openai_models(origin + "/v1", "")
-        if ids:
-            servers.append({"kind": "openai-compat", "origin": origin,
-                            "base": origin + "/v1", "key": "", "fixed_model": "",
-                            "models": ids})
-            seen.add(origin)
+        jobs.append((origin, origin + "/v1", "", ""))
+    # Skip endpoints that were empty recently (negative cache), but always
+    # re-probe the pinned origin so a restarted server is found again.
+    pinned_origin = (current().get("origin") or "").strip()
+    pinned_ids = list(current().get("model") or "")
+    if not force and now - neg_at < _DISC_NEG_TTL_S:
+        jobs = [j for j in jobs
+                if j[0] not in neg_origins or j[0] == pinned_origin]
+    found = _probe_batch(jobs)
+    found_ids = {m for srv in found for m in srv["models"]}
     with _DISC_LOCK:
-        _DISC_CACHE.update(at=now, servers=servers)
-    return list(servers)
+        # pinned origin missing from a fresh probe: keep serving the pinned
+        # model so a briefly-busy server does not vanish from the picker.
+        if pinned_origin and pinned_ids and pinned_ids not in found_ids \
+                and all(srv["origin"] != pinned_origin for srv in found):
+            found.append({"kind": "openai-compat", "origin": pinned_origin,
+                          "base": pinned_origin + "/v1", "key": "",
+                          "fixed_model": pinned_ids, "models": [pinned_ids]})
+        _DISC_CACHE.update(at=now, servers=found)
+        _DISC_NEG_CACHE.update(at=now,
+                               origins=[srv["origin"] for srv in found])
+    return list(found)
 
 
 def openai_server_for(model_id: str) -> dict | None:

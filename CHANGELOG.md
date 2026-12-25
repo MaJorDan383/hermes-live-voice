@@ -4,6 +4,15 @@
 
 ### MaJorDan383 fork additions
 
+- **Picker actually shows up now (2026-12-25).** Root cause: the plugin API proxy for
+  `/voice_model` gave up at 3 s while the bridge discovery probe takes ~6–8 s cold, so the
+  renderer always saw `options: []` and the picker (gated on a non-empty list) never rendered.
+  Three-part fix: (1) discovery probes all known OpenAI-compat ports in parallel with a 0.7 s
+  budget and a 15 s negative cache — cold discovery is now ~1 s instead of 6 s; (2) the pinned
+  origin/model is kept in the picker even when its server is briefly busy; (3) the plugin API
+  timeouts raised to 15 s and the renderer falls through to the direct bridge fetch when the
+  proxy returns an empty list.
+
 - **Fix picker hidden after switching / when 8765 flapped (2026-12-25).** Two bugs: (1) the picker
   refresh used a 2.5 s `fetch` timeout while `/voice_model` can take ~8 s (probe/catalog on a cold
   machine), so the response landed after the abort and `voiceModels` stayed empty forever; timeout

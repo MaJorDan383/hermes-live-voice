@@ -2594,18 +2594,26 @@ var VoiceController = class {
     }
   }
   async voiceModelGet() {
+    let data = null;
     try {
-      return await this.ctx.rest("/voice_model");
+      data = await this.ctx.rest("/voice_model");
     } catch (_error) {
       // plugin API route may not be loaded yet; bridge web-tools helper serves it locally
     }
-    try {
-      const response = await fetch("http://127.0.0.1:1917/voice_model", { signal: AbortSignal.timeout(8000) });
-      if (response.ok) return await response.json();
-    } catch (_error) {
-      // bridge helper not ready
+    if (!data || !Array.isArray(data.options) || data.options.length === 0) {
+      // The plugin API proxy gives up early when the bridge probe is slow;
+      // fall back to the bridge endpoint directly (longer budget).
+      try {
+        const response = await fetch("http://127.0.0.1:1917/voice_model", { signal: AbortSignal.timeout(15000) });
+        if (response.ok) {
+          const direct = await response.json();
+          data = direct?.options?.length ? direct : data;
+        }
+      } catch (_error) {
+        // bridge helper not ready
+      }
     }
-    return null;
+    return data;
   }
   async refreshVoiceModel() {
     const snapshot = this.client.getSnapshot?.();
