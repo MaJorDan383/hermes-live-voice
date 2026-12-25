@@ -1,6 +1,5 @@
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import React, { act } from "react";
 import { Window } from "happy-dom";
 import WebSocket, { WebSocketServer } from "ws";
@@ -8,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { host, sibling } from "./fixtures/hermes-plugin-sdk.js";
 
 const bundleUrl = new URL("../plugins/hermes-live/desktop/plugin.js", import.meta.url);
-const sdkPath = fileURLToPath(new URL("./fixtures/hermes-plugin-sdk.js", import.meta.url));
+// A file:// URL works as an import specifier on POSIX and Windows alike
+// (a bare Windows path would be read as a "c:" URL scheme).
+const sdkPath = new URL("./fixtures/hermes-plugin-sdk.js", import.meta.url).href;
 const loadDir = new URL("../node_modules/.cache/hermes-live-desktop-test/", import.meta.url);
 const taskId = "task_0123456789abcdef0123456789abcdef";
 const runningTask = {
@@ -119,6 +120,44 @@ describe("Hermes Desktop plugin bundle", () => {
     expect(page.requests.filter((request) => request.type === "session.start")[1].conversation)
       .toEqual({ mode: "resume", sessionId: "chat_2" });
   });
+
+  it("shows the local voice model picker only while live and pins a detected server origin", async () => {
+    const voiceModel = {
+      current: { model: "fake-7b", source: "override" },
+      options: [
+        { id: "fake-7b", label: "fake-7b (llama.cpp)", raw: "fake-7b", resident: true,
+          engine: "openai-compat", origin: "http://127.0.0.1:18123" },
+        { id: "studio-model", label: "studio-model", raw: "studio-model", resident: false },
+      ],
+      effective: { mode: "voice-model", model: "fake-7b" },
+    };
+    const page = await mountDesktop({ voiceModel });
+    expect(page.text()).not.toContain("Voice model");
+    await page.click("Start Live Voice");
+    await page.waitFor(() => expect(page.text()).toContain("Voice model"));
+    const select = page.document.querySelector("select");
+    expect(select.value).toBe("fake-7b");
+    expect([...select.options].map((option) => option.value)).toEqual(["fake-7b", "studio-model"]);
+    expect([...select.options].map((option) => option.title)).toEqual([
+      "fake-7b (llama.cpp)", "studio-model",
+    ]);
+    await act(async () => {
+      select.value = "studio-model";
+      select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await page.waitFor(() => expect(page.voiceCalls.some((call) => call.method === "POST")).toBe(true));
+    expect(page.voiceCalls.find((call) => call.method === "POST").body).toEqual({ model: "studio-model" });
+    await act(async () => {
+      select.value = "fake-7b";
+      select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await page.waitFor(() => expect(page.voiceCalls.filter((call) => call.method === "POST")).toHaveLength(2));
+    expect(page.voiceCalls.filter((call) => call.method === "POST")[1].body).toEqual({
+      model: "fake-7b", origin: "http://127.0.0.1:18123",
+    });
+  });
 });
 
 async function loadPlugin() {
@@ -130,7 +169,7 @@ async function loadPlugin() {
   return (await import(target.href)).default;
 }
 
-async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks = [], microphone = false } = {}) {
+async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks = [], microphone = false, voiceModel } = {}) {
   host.state.focusedStoredSessionId.set(chatId);
   const window = new Window({ url: "http://127.0.0.1:9120/", settings: {
     disableJavaScriptEvaluation: true, disableJavaScriptFileLoading: true,
@@ -149,6 +188,7 @@ async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks 
   const url = `ws://127.0.0.1:${server.address().port}/api/plugins/hermes-live/live`;
   const requests = [];
   const protocols = [];
+  const voiceCalls = [];
   server.on("connection", (socket, request) => {
     protocols.push(request.headers["sec-websocket-protocol"]);
     socket.on("message", (raw) => {
@@ -186,7 +226,13 @@ async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks 
   const disposers = [];
   const ctx = {
     registerMany: (items) => contributions.push(...items),
-    rest: async (path) => {
+    rest: async (path, options) => {
+      if (path === "/voice_model") {
+        const method = options?.method ?? "GET";
+        voiceCalls.push({ method, body: options?.body });
+        if (method !== "POST") return voiceModel ?? { options: [] };
+        return { ok: true, ...voiceModel, current: { ...voiceModel.current, model: options.body.model } };
+      }
       expect(path).toBe("/status");
       return status ?? { configured: true, reachable: true, ready: true };
     },
@@ -221,6 +267,7 @@ async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks 
   });
   return {
     areas: contributions.map((item) => item.area),
+    document: window.document, window, voiceCalls,
     requests, protocols, mintCalls, button, waitFor,
     text: () => window.document.body.textContent,
     async click(label) { await act(async () => {

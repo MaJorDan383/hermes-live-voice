@@ -105,7 +105,11 @@ function VoiceStrip({ voice }) {
   const connected = snapshot.connection === "ready";
   const live = LIVE_CONNECTIONS.has(snapshot.connection);
   const items = taskItems(snapshot);
-  if (!live && !notice) return null;
+  const voiceModels = view.voiceModels ?? [];
+  // The picker belongs to an active live session. When the session stops,
+  // clear it from the composer even if a previous refresh still has options.
+  const hasPicker = live && voiceModels.length > 0;
+  if (!live && !notice && !hasPicker) return null;
 
   const activeCount = snapshot.activeTasks.length;
   const unreadCount = items.filter((item) => item.notification).length;
@@ -113,17 +117,96 @@ function VoiceStrip({ voice }) {
   const hasMicrophone = acceptsPcm(audio?.input);
   const label = !connected
     ? snapshot.connection === "closing" ? "ending…" : "connecting…"
-    : view.speaking ? "speaking" : view.microphone ? "listening" : hasMicrophone ? "microphone off" : "connected";
+    : view.speaking
+      ? "speaking"
+      : view.hearing
+        ? "hearing you…"
+        : view.microphone ? "listening" : hasMicrophone ? "microphone off" : "connected";
   const pushToTalk = audio?.turnDetection === "disabled";
+  const mainSlot = view.voiceEffective?.mode === "main-slot";
+  const pickerOptions = (mainSlot
+    ? [{ id: "__local_main__", label: "Local (main)", title: view.voiceEffective?.model || "Local (main)" }]
+    : []
+  ).concat(voiceModels);
+  const modelPicker = hasPicker ? (
+    <label
+      title="Local model used for live voice when the main model is cloud-hosted"
+      style={{ display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: live ? "0" : "auto", opacity: 0.85 }}
+    >
+      {view.voiceModelBusy ? "switching…" : "Voice model"}
+      <span style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+        <select
+          value={mainSlot ? "__local_main__" : view.voiceModel ?? ""}
+          disabled={view.voiceModelBusy}
+          onChange={(event) => void voice.setVoiceModel(event.target.value)}
+          style={{
+            appearance: "none",
+            WebkitAppearance: "none",
+            MozAppearance: "none",
+            colorScheme: "dark",
+            background: "transparent",
+            color: "inherit",
+            border: 0,
+            borderBottom: "1px solid color-mix(in srgb, currentColor 18%, transparent)",
+            borderRadius: 0,
+            padding: "0 0.85rem 0.05rem 0.1rem",
+            fontSize: "0.75rem",
+            lineHeight: 1.25,
+            outline: "none",
+            boxShadow: "none",
+            maxWidth: "22ch",
+            textOverflow: "ellipsis",
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            cursor: "pointer",
+            opacity: 0.85,
+          }}
+        >
+          {pickerOptions.map((item) => (
+            <option
+              key={item.id}
+              value={item.id}
+              title={item.title || item.label || item.id}
+              style={{ background: "#18181b", color: "#ffffff" }}
+            >
+              {item.label || item.id}
+            </option>
+          ))}
+        </select>
+        <span
+          aria-hidden="true"
+          style={{
+            position: "absolute",
+            right: "0.2rem",
+            top: "50%",
+            transform: "translateY(-55%)",
+            fontSize: "0.55rem",
+            opacity: 0.45,
+            pointerEvents: "none",
+          }}
+        >
+          ▾
+        </span>
+      </span>
+    </label>
+  ) : null;
 
   return (
     <div role="region" aria-label="Live Voice" style={{ display: "grid", gap: "0.25rem", padding: "0.375rem 0.5rem", fontSize: "0.75rem" }}>
-      {live ? (
+      {live || hasPicker ? (
         <div style={{ display: "flex", alignItems: "center", gap: "0.375rem", flexWrap: "wrap" }}>
-          <span role="status" style={{ fontWeight: 500 }}>{`Live Voice · ${label}`}</span>
-          {connected && pushToTalk && view.microphone ? <span style={{ opacity: 0.7 }}>Turn the microphone off to send.</span> : null}
-          <span style={{ flex: 1 }} />
-          {items.length ? (
+          {live ? <span role="status" style={{ fontWeight: 500 }}>{`Live Voice · ${label}`}</span> : null}
+          {live && view.heard ? (
+            <span
+              style={{ opacity: 0.7, maxWidth: "28ch", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              title={view.heard}
+            >
+              {`“${view.heard}”`}
+            </span>
+          ) : null}
+          {live && connected && pushToTalk && view.microphone ? <span style={{ opacity: 0.7 }}>Turn the microphone off to send.</span> : null}
+          {live ? <span style={{ flex: 1 }} /> : null}
+          {live && items.length ? (
             <Button
               type="button"
               variant="ghost"
@@ -134,12 +217,12 @@ function VoiceStrip({ voice }) {
               {`Tasks · ${activeCount} running${unreadCount ? ` · ${unreadCount} new` : ""}`}
             </Button>
           ) : null}
-          {connected && view.speaking ? (
+          {live && connected && view.speaking ? (
             <Button type="button" variant="ghost" size="xs" onClick={() => voice.interrupt()}>
               Interrupt
             </Button>
           ) : null}
-          {connected && hasMicrophone ? (
+          {live && connected && hasMicrophone ? (
             <Button
               type="button"
               variant="ghost"
@@ -152,6 +235,7 @@ function VoiceStrip({ voice }) {
               {view.microphone ? (pushToTalk ? "Send" : "Mute") : "Unmute"}
             </Button>
           ) : null}
+          {modelPicker}
         </div>
       ) : null}
       {live && view.tasksOpen && items.length ? (

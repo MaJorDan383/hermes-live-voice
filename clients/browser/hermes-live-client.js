@@ -297,7 +297,8 @@ export class HermesLiveClient {
             ...(this.profileId ? { profileId: this.profileId } : {}),
             ...(this.userLabel ? { userLabel: this.userLabel } : {}),
             conversation,
-            features: ["main_chat_relay"],
+            // `features` is not sent: the installed gateway rejects an unknown
+            // session.start field (client_message_failed "Invalid client message").
           });
         } catch (error) {
           failStartup(error, "session_start_send_failed");

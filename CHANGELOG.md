@@ -4,6 +4,37 @@
 
 ### MaJorDan383 fork additions
 
+- **Bug-fix pass: sources, discovery cache, lease hand-off, Windows tests (2026-12-25).**
+  *Desktop plugin sources now match the shipped bundle.* The picker, the direct-bridge
+  fall-through and the `session.start` without `features` existed only in the built
+  `plugins/hermes-live/desktop/plugin.js`; `scripts/build-desktop-plugin.mjs --check` failed.
+  Ported into `clients/desktop/hermes-live-desktop.jsx` (Voice model select, `Local (main)` row
+  while main-slot routing is active, `hearing you…` + heard text, hover `title`), 
+  `clients/desktop/voice-controller.js` (`voiceModelGet`/`refreshVoiceModel`/`setVoiceModel`/
+  `unloadVoiceModel`, live-transition refresh, close clearing) and
+  `clients/browser/hermes-live-client.js` (drop the rejected `features` field). The rebuilt
+  bundle is equivalent to the hand-patched one.
+  *Picker tooltips show the full label* (`title={item.title || item.label || item.id}`) instead
+  of the raw model id.
+  *Selecting a detected server pins its origin end to end*: renderer sends `origin` with the
+  POST when the chosen option carries one; `plugin_api.py` validates and forwards it (http(s)
+  URL, ≤300 chars).
+  *Discovery cache fix* (`voice_settings.py`): the active-origin cache refreshed its timestamp on
+  every call, so with no server active nothing was re-probed while requests kept arriving. A full
+  probe of all known ports now runs at most every 15 s; in between only previously-answered
+  origins and the pinned one are checked. `openai_server_for()` uses the cached discovery (no
+  per-turn full probe), `set_choice()` invalidates both caches, and `set_choice()` rejects a
+  non-http(s) `origin`.
+  *Lease hand-off when a compat server is selected* (`llm_lease.py`): `ensure()` now unloads the
+  Studio model it had loaded (and stops a llama-server fallback lease) instead of leaving it
+  resident.
+  *Studio variantless fallback is remembered*: the success path could never add to
+  `_VARIANTLESS_OK` (it tested the suffixed name that had just been rejected), so every load
+  retried the 404 first.
+  *Tests*: `test/desktop-plugin.test.js` now runs on Windows (imports the SDK fixture via a
+  `file://` URL instead of a bare `C:\` path) and gained a picker regression test (renders only
+  while live, option labels/tooltips, POST body with and without `origin`). 10/10 pass;
+  `npm run check:desktop-plugin` passes.
 - **Picker actually shows up now (2026-12-25).** Root cause: the plugin API proxy for
   `/voice_model` gave up at 3 s while the bridge discovery probe takes ~6–8 s cold, so the
   renderer always saw `options: []` and the picker (gated on a non-empty list) never rendered.

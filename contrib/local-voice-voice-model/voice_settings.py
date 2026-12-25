@@ -96,18 +96,24 @@ def set_choice(model: str, variant: str | None = None, ctx: int | None = None,
     cleaned = _clean_model(model)
     if not cleaned:
         raise ValueError("model must be a non-empty model id or path")
+    origin_clean = (origin or "").strip().rstrip("/")
+    if origin_clean and not re.match(r"^https?://[^\s/]+", origin_clean):
+        raise ValueError("origin must be an http(s) URL")
     with _LOCK:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "model": cleaned,
             "variant": _clean_variant(variant) if variant is not None else "",
             "ctx": _clean_ctx(ctx if ctx is not None else current()["ctx"]),
-            "origin": (origin or "").strip().rstrip("/") or None,
+            "origin": origin_clean or None,
             "updatedAt": time.time(),
         }
         tmp = STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(STATE_FILE)
+        # a new selection may point at a server the last probe did not see
+        _DISC_CACHE.update(at=0.0)
+        _DISC_ACTIVE_CACHE.update(at=0.0)
     return current()
 
 
@@ -416,8 +422,8 @@ def _server_label(server: dict) -> str:
 _OPENAI_COMPAT_ENV = "VOICE_LLM_OPENAI_ENDPOINTS"  # "http://host:port[/v1]|model@url|..."
 _DISC_CACHE: dict = {"at": 0.0, "servers": []}
 _DISC_LOCK = threading.Lock()
-_DISC_NEG_CACHE: dict = {"at": 0.0, "origins": []}   # origins with no models, retried after _DISC_NEG_TTL_S
-_DISC_NEG_TTL_S = 15.0
+_DISC_ACTIVE_CACHE: dict = {"at": 0.0, "origins": []}   # origins that answered; others are re-probed after _DISC_ACTIVE_TTL_S
+_DISC_ACTIVE_TTL_S = 15.0
 _DISC_TTL_S = 10.0
 
 _KNOWN_LOCAL_PORTS = (
@@ -514,46 +520,64 @@ def discover_openai_compatible_servers(force: bool = False) -> list[dict]:
     with _DISC_LOCK:
         if not force and _DISC_CACHE["at"] and (now - _DISC_CACHE["at"]) < _DISC_TTL_S:
             return list(_DISC_CACHE["servers"])
-        neg_at, neg_origins = _DISC_NEG_CACHE["at"], set(_DISC_NEG_CACHE["origins"])
+        active_at, active = _DISC_ACTIVE_CACHE["at"], set(_DISC_ACTIVE_CACHE["origins"])
+    cur = current()
+    pinned_origin = str(cur.get("origin") or "").strip().rstrip("/")
+    pinned_model = str(cur.get("model") or "").strip()
     jobs: list[tuple[str, str, str, str]] = []
     for ep in _env_endpoints():
         jobs.append((ep["origin"], ep["base"], ep["key"], ep["fixed_model"]))
+    if pinned_origin and pinned_origin not in {j[0] for j in jobs}:
+        # A pinned server can be on any port the known list does not cover.
+        jobs.append((pinned_origin, pinned_origin + "/v1",
+                     _key_for_origin(pinned_origin), ""))
     for _label, port in _KNOWN_LOCAL_PORTS:
         origin = f"http://127.0.0.1:{port}"
         if origin in {j[0] for j in jobs}:
             continue
         jobs.append((origin, origin + "/v1", "", ""))
-    # Skip endpoints that were empty recently (negative cache), but always
-    # re-probe the pinned origin so a restarted server is found again.
-    pinned_origin = (current().get("origin") or "").strip()
-    pinned_ids = list(current().get("model") or "")
-    if not force and now - neg_at < _DISC_NEG_TTL_S:
-        jobs = [j for j in jobs
-                if j[0] not in neg_origins or j[0] == pinned_origin]
+    # Only re-probe servers that answered before, plus the pinned origin, until
+    # the full-probe window expires; then every known port is checked again.
+    last_full = _DISC_ACTIVE_CACHE["at"]
+    probed_all = True
+    if not force and last_full and (now - last_full) < _DISC_ACTIVE_TTL_S:
+        jobs = [j for j in jobs if j[0] in active or j[0] == pinned_origin]
+        probed_all = False
     found = _probe_batch(jobs)
-    found_ids = {m for srv in found for m in srv["models"]}
     with _DISC_LOCK:
         # pinned origin missing from a fresh probe: keep serving the pinned
         # model so a briefly-busy server does not vanish from the picker.
-        if pinned_origin and pinned_ids and pinned_ids not in found_ids \
-                and all(srv["origin"] != pinned_origin for srv in found):
+        if pinned_origin and pinned_model and all(srv["origin"] != pinned_origin for srv in found):
             found.append({"kind": "openai-compat", "origin": pinned_origin,
-                          "base": pinned_origin + "/v1", "key": "",
-                          "fixed_model": pinned_ids, "models": [pinned_ids]})
+                          "base": pinned_origin + "/v1",
+                          "key": _key_for_origin(pinned_origin),
+                          "fixed_model": "", "models": [pinned_model]})
         _DISC_CACHE.update(at=now, servers=found)
-        _DISC_NEG_CACHE.update(at=now,
-                               origins=[srv["origin"] for srv in found])
+        _DISC_ACTIVE_CACHE.update(origins=[srv["origin"] for srv in found])
+        if probed_all:
+            _DISC_ACTIVE_CACHE.update(at=now)
     return list(found)
+
+
+def _key_for_origin(origin: str) -> str:
+    """Bearer key an explicit VOICE_LLM_OPENAI_ENDPOINTS entry carries for ``origin``."""
+    want = origin.strip().rstrip("/")
+    for ep in _env_endpoints():
+        if ep.get("origin", "").rstrip("/") == want:
+            return ep.get("key") or ""
+    return ""
 
 
 def openai_server_for(model_id: str) -> dict | None:
     """The server serving this model id: the pinned origin from the picker
     selection first, then a fresh discovery probe."""
-    pinned = (current().get("origin") or "").strip()
+    pinned = str(current().get("origin") or "").strip().rstrip("/")
     if pinned and model_id:
         return {"kind": "openai-compat", "origin": pinned, "base": pinned + "/v1",
-                "key": "", "fixed_model": "", "models": [model_id]}
-    for server in discover_openai_compatible_servers(force=True):
+                "key": _key_for_origin(pinned), "fixed_model": "", "models": [model_id]}
+    # Cached discovery (10 s TTL, 15 s full re-probe): this runs on the voice
+    # turn hot path, so it must not probe every known port per request.
+    for server in discover_openai_compatible_servers():
         if model_id in server.get("models", []):
             return server
     return None

@@ -523,6 +523,9 @@ async def voice_model_post(request: Request) -> dict[str, Any]:
             safe["variant"] = body["variant"].strip()[:40]
         if isinstance(body.get("ctx"), (int, float)):
             safe["ctx"] = int(body["ctx"])
+        origin = body.get("origin")
+        if isinstance(origin, str) and origin.startswith(("http://", "https://")):
+            safe["origin"] = origin.strip()[:300]
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=2.0), trust_env=False) as client:
             r = await client.post(VOICE_MODEL_URL, json=safe, headers={"Accept": "application/json"})

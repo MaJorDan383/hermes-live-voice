@@ -11,6 +11,8 @@ export const PLUGIN_ID = "hermes-live";
 export const ACTIVE_TASK_STATES = new Set(["accepted", "queued", "running", "stopping"]);
 export const LIVE_CONNECTIONS = new Set(["connecting", "starting", "ready", "closing"]);
 const STATUS_REFRESH_MS = 15_000;
+const VOICE_MODEL_URL = "http://127.0.0.1:1917/voice_model";
+const VOICE_MODEL_UNLOAD_URL = "http://127.0.0.1:1917/voice_model_unload";
 const MAX_LISTED_TASKS = 12;
 
 export const TASK_STATE_LABELS = {
@@ -118,16 +120,27 @@ export class VoiceController {
       snapshot: this.client.getSnapshot(),
       microphone: false,
       speaking: false,
+      hearing: false,
+      heard: "",
       busy: "",
       notice: null,
       pending: [],
       tasksOpen: false,
+      voiceModel: "",
+      voiceModels: [],
+      voiceEffective: null,
+      voiceModelBusy: false,
     });
+    this.voiceRefreshInFlight = false;
     this.listen();
-    ctx.setInterval(() => void this.refreshStatus(), STATUS_REFRESH_MS);
+    ctx.setInterval(() => {
+      void this.refreshStatus();
+      void this.refreshVoiceModel();
+    }, STATUS_REFRESH_MS);
     ctx.onDispose(host.state.focusedStoredSessionId.listen((sessionId) => this.followChat(sessionId)));
     ctx.onDispose(() => void this.dispose());
     void this.refreshStatus();
+    void this.refreshVoiceModel();
   }
 
   update(patch) {
@@ -220,6 +233,109 @@ export class VoiceController {
     }
   }
 
+  // The bridge web-tools helper (:1917) owns the voice-model choice and the
+  // running-server discovery. The plugin API proxies it; when the proxy gives
+  // up early (slow cold probe) fall back to the bridge itself.
+  async voiceModelGet() {
+    let data = null;
+    try {
+      data = await this.ctx.rest("/voice_model");
+    } catch {
+      /* plugin API route may not be loaded yet; bridge serves it locally */
+    }
+    if (!data || !Array.isArray(data.options) || data.options.length === 0) {
+      try {
+        const response = await fetch(VOICE_MODEL_URL, { signal: AbortSignal.timeout(15_000) });
+        if (response.ok) {
+          const direct = await response.json();
+          if (Array.isArray(direct?.options) && direct.options.length) data = direct;
+        }
+      } catch {
+        /* bridge helper not ready */
+      }
+    }
+    return data;
+  }
+
+  async refreshVoiceModel() {
+    if (this.voiceRefreshInFlight) return;
+    if (!LIVE_CONNECTIONS.has(this.client.getSnapshot?.()?.connection)) {
+      // The composer picker is only meaningful while Live Voice is connected.
+      const { voiceModels, voiceModel } = this.state.get();
+      if (voiceModels.length || voiceModel) this.update({ voiceModel: "", voiceModels: [], voiceEffective: null });
+      return;
+    }
+    this.voiceRefreshInFlight = true;
+    try {
+      const data = await this.voiceModelGet();
+      if (data && Array.isArray(data.options) && data.options.length) {
+        this.update({
+          voiceModel: data.current?.model ?? "",
+          voiceModels: data.options,
+          voiceEffective: data.effective ?? null,
+        });
+      }
+    } finally {
+      this.voiceRefreshInFlight = false;
+    }
+  }
+
+  async setVoiceModel(model) {
+    if (!model || model === "__local_main__" || model === this.state.get().voiceModel) return;
+    // A discovered OpenAI-compatible server keeps its origin pinned on the
+    // selection so the serve process (which carries no discovery env) can route.
+    const origin = this.state.get().voiceModels.find((option) => option.id === model)?.origin;
+    const body = origin ? { model, origin } : { model };
+    this.update({ voiceModelBusy: true });
+    try {
+      let data = null;
+      try {
+        data = await this.ctx.rest("/voice_model", { method: "POST", body });
+      } catch {
+        const response = await fetch(VOICE_MODEL_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        data = await response.json();
+      }
+      if (data?.ok === false) throw new Error(data.error || "switch failed");
+      const current = data?.current?.model ?? model;
+      const effective = data?.effective ?? this.state.get().voiceEffective;
+      this.update({
+        voiceModel: current,
+        voiceModels: data?.options ?? this.state.get().voiceModels,
+        voiceEffective: effective,
+        voiceModelBusy: false,
+      });
+      this.notify("info", effective?.mode === "main-slot"
+        ? `Fallback voice model: ${current.split("/").pop()} — current session uses Local (main)`
+        : `Local voice model: ${current.split("/").pop()}`);
+    } catch (error) {
+      this.update({ voiceModelBusy: false });
+      this.notify("danger", errorText(error, "Could not switch the local voice model."));
+    }
+  }
+
+  // When Live Voice stops, release the voice model's GPU slot (best-effort).
+  // Skipped while main-slot routing is active (the slot belongs to the main model).
+  async unloadVoiceModel() {
+    try {
+      if (!LIVE_CONNECTIONS.has(this.client.getSnapshot?.()?.connection)) return;
+      if (this.state.get().voiceEffective?.mode === "main-slot") return;
+      await fetch(VOICE_MODEL_UNLOAD_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      /* best-effort only: Studio idle auto-unload remains the backstop */
+    }
+  }
+
   async refreshStatus() {
     if (LIVE_CONNECTIONS.has(this.state.get().snapshot.connection)) return;
     try {
@@ -275,7 +391,11 @@ export class VoiceController {
       this.update({ pending: [...this.requests.values()] });
     };
     this.clientListeners = [
-      client.subscribe((snapshot) => this.update({ snapshot })),
+      client.subscribe((snapshot) => {
+        const wasLive = LIVE_CONNECTIONS.has(this.state.get().snapshot?.connection);
+        this.update({ snapshot });
+        if (!wasLive && LIVE_CONNECTIONS.has(snapshot?.connection)) void this.refreshVoiceModel();
+      }),
       client.on("audio.output", (message) => {
         this.audio?.play(message).catch((error) => this.notify("danger", errorText(error, "The reply could not be played.")));
       }),
@@ -284,7 +404,14 @@ export class VoiceController {
         this.audio?.clearPlayback();
         this.notify("danger", clamp(message.error));
       }),
-      client.on("input.speech_started", () => this.audio?.interrupt("user started speaking")),
+      client.on("input.speech_started", () => {
+        this.audio?.interrupt("user started speaking");
+        this.update({ hearing: true, heard: "" });
+      }),
+      client.on("transcript.delta", (message) => {
+        if (message.speaker === "user") this.update({ hearing: !message.final, heard: message.text || "" });
+      }),
+      client.on("response.started", () => this.update({ hearing: false })),
       client.on("input.pause_requested", () => {
         void this.audio?.stopMicrophone({ endTurn: false })
           .then(() => this.notify("neutral", "Microphone paused by voice command."))
@@ -312,7 +439,10 @@ export class VoiceController {
       client.on("close", (event) => {
         this.releaseAudio();
         this.requests.clear();
-        this.update({ microphone: false, speaking: false, busy: "", pending: [] });
+        this.update({
+          microphone: false, speaking: false, hearing: false, heard: "", busy: "", pending: [],
+          voiceModel: "", voiceModels: [], voiceEffective: null,
+        });
         if (event && !event.clean) this.notify("warning", "Voice disconnected. Tasks keep running; start voice again to follow them.");
         void this.refreshStatus();
       }),
@@ -358,6 +488,7 @@ export class VoiceController {
 
   stop(reason = "ended from Hermes Desktop") {
     void this.audio?.stopMicrophone({ endTurn: false }).catch(() => undefined);
+    void this.unloadVoiceModel();
     return this.run("disconnect", () => this.client.disconnect(reason));
   }
 

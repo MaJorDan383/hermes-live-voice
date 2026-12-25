@@ -362,22 +362,6 @@ class StudioLlmLease:
         return False
 
     # -- lifecycle ---------------------------------------------------------
-    def _api_load_variantless(self, model: str) -> bool:
-        """True once a variantless load attempt succeeded for ``model``."""
-        try:
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": "warm"}],
-                "max_tokens": 1,
-            }
-            r = self._post("/v1/chat/completions", payload, timeout=60.0)
-            if r is not None and 200 <= r[0] < 300:
-                _VARIANTLESS_OK.add(model)
-                return True
-        except Exception:
-            pass
-        return False
-
     def _api_load(self, model: str, variant: str) -> tuple[int | None, str]:
         """Load through Studio's OpenAI auto-switch: an API load, not a UI pin.
 
@@ -391,27 +375,38 @@ class StudioLlmLease:
         loads with ``user_initiated=False`` — the API provenance Studio frees
         after its own ``auto_unload_idle_seconds`` TTL.
 
+        Newer Studio builds reject the ``":variant"`` suffix with 404 "not
+        downloaded" even when the base model is cached: when the suffixed target
+        is refused, the bare model id is tried once and remembered.
+
         Returns ``(status_code | None, detail)``; ``None`` means no response.
         """
-        target = f"{model}:{variant}" if variant else model
-        if target != model and target not in _VARIANTLESS_OK:
-            # Newer Studio builds reject the ":variant" suffix with 404
-            # "not downloaded" even when the base model is cached — retry
-            # without the suffix and remember it for this session.
-            probe = f"{model}" if self._api_load_variantless(model) else target
-            if probe != target:
-                target = probe
-        payload = {
-            "model": target,
-            "messages": [{"role": "user", "content": "warm up"}],
-            "max_tokens": 1,
-            "stream": False,
-        }
-        r = self._post("/v1/chat/completions", payload, timeout=120.0)
-        if r is None:
-            return None, "no response"
-        detail = f"HTTP {r.status_code}: {r.text[:200]}" if r.status_code >= 300 else f"HTTP {r.status_code}"
-        return r.status_code, detail
+        if variant and model not in _VARIANTLESS_OK:
+            targets = [f"{model}:{variant}", model]
+        else:
+            targets = [model]
+        last: tuple[int | None, str] = (None, "no response")
+        for target in targets:
+            payload = {
+                "model": target,
+                "messages": [{"role": "user", "content": "warm up"}],
+                "max_tokens": 1,
+                "stream": False,
+            }
+            r = self._post("/v1/chat/completions", payload, timeout=120.0)
+            if r is None:
+                return None, "no response"
+            detail = (f"HTTP {r.status_code}: {r.text[:200]}"
+                      if r.status_code >= 300 else f"HTTP {r.status_code}")
+            if 200 <= r.status_code < 300:
+                if variant and target == model and len(targets) > 1:
+                    _VARIANTLESS_OK.add(model)
+                return r.status_code, detail
+            last = (r.status_code, detail)
+            # Only the suffix rejection (400/404/422) is worth a bare-id retry.
+            if target == model or r.status_code not in (400, 404, 422):
+                break
+        return last
 
     def _release_owned_model(self, why: str) -> None:
         """Unload the Studio model this lease loaded (when the selection changes)."""
@@ -440,6 +435,14 @@ class StudioLlmLease:
             except Exception:
                 server = None
             if server is not None:
+                if self._active:
+                    # The voice model is served elsewhere now: give back the
+                    # Studio slot this lease held.
+                    self._unload_locked("voice model is now served by an OpenAI-compatible server")
+                if self._direct_active:
+                    # ... and release a llama-server fallback lease, if any.
+                    self._direct.stop()
+                    self._direct_active = False
                 self._active = False
                 self._owned_model = None
                 self.last_used = time.time()

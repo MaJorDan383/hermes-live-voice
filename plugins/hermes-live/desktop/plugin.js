@@ -270,6 +270,8 @@ var HermesLiveClient = class {
             ...this.profileId ? { profileId: this.profileId } : {},
             ...this.userLabel ? { userLabel: this.userLabel } : {},
             conversation
+            // `features` is not sent: the installed gateway rejects an unknown
+            // session.start field (client_message_failed "Invalid client message").
           });
         } catch (error) {
           failStartup(error, "session_start_send_failed");
@@ -2400,6 +2402,8 @@ var PLUGIN_ID = "hermes-live";
 var ACTIVE_TASK_STATES2 = /* @__PURE__ */ new Set(["accepted", "queued", "running", "stopping"]);
 var LIVE_CONNECTIONS = /* @__PURE__ */ new Set(["connecting", "starting", "ready", "closing"]);
 var STATUS_REFRESH_MS = 15e3;
+var VOICE_MODEL_URL = "http://127.0.0.1:1917/voice_model";
+var VOICE_MODEL_UNLOAD_URL = "http://127.0.0.1:1917/voice_model_unload";
 var MAX_LISTED_TASKS = 12;
 var TASK_STATE_LABELS = {
   accepted: "Accepted",
@@ -2502,6 +2506,7 @@ var VoiceController = class {
       voiceEffective: null,
       voiceModelBusy: false
     });
+    this.voiceRefreshInFlight = false;
     this.listen();
     ctx.setInterval(() => {
       void this.refreshStatus();
@@ -2549,13 +2554,16 @@ var VoiceController = class {
           settled = true;
           clearTimeout(timer);
           if (typeof dispose === "function") {
-            try { dispose(); } catch (_error) { /* listener already gone */ }
+            try {
+              dispose();
+            } catch {
+            }
           }
           resolve(value);
         };
         const timer = setTimeout(
           () => finish({ ok: false, error: "The main model is still working on that request." }),
-          110000
+          11e4
         );
         if (typeof host.onEvent === "function") {
           dispose = host.onEvent("message.complete", (event) => {
@@ -2563,7 +2571,7 @@ var VoiceController = class {
             const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
             const payloadText = typeof payload.text === "string" ? payload.text : "";
             if (payload.error) {
-              finish({ ok: false, error: String(payload.error).slice(0, 1000) });
+              finish({ ok: false, error: String(payload.error).slice(0, 1e3) });
               return;
             }
             if (payload.status === "error" || payload.failed === true) {
@@ -2574,74 +2582,83 @@ var VoiceController = class {
               finish({ ok: false, error: "The main model finished without a spoken answer." });
               return;
             }
-            finish({ ok: true, content: payloadText.slice(0, 8000) });
+            finish({ ok: true, content: payloadText.slice(0, 8e3) });
           });
         }
         (async () => {
           const params = { session_id: sessionId, text, surface: "voice-live", voice_turn: true };
           try {
             await host.request("prompt.submit", params);
-          } catch (firstError) {
-            // A chat the backend no longer holds in memory can be reopened from its saved id.
+          } catch {
             await host.request("session.resume", { session_id: sessionId });
             await host.request("prompt.submit", params);
           }
-        })().catch((error) => finish({ ok: false, error: errorText(error, "The chat could not accept that prompt.") }));
+        })().catch(
+          (error) => finish({ ok: false, error: errorText(error, "The chat could not accept that prompt.") })
+        );
       });
       reply(outcome);
     } catch (error) {
       reply({ ok: false, error: errorText(error, "The chat could not accept that prompt.") });
     }
   }
+  // The bridge web-tools helper (:1917) owns the voice-model choice and the
+  // running-server discovery. The plugin API proxies it; when the proxy gives
+  // up early (slow cold probe) fall back to the bridge itself.
   async voiceModelGet() {
     let data = null;
     try {
       data = await this.ctx.rest("/voice_model");
-    } catch (_error) {
-      // plugin API route may not be loaded yet; bridge web-tools helper serves it locally
+    } catch {
     }
     if (!data || !Array.isArray(data.options) || data.options.length === 0) {
-      // The plugin API proxy gives up early when the bridge probe is slow;
-      // fall back to the bridge endpoint directly (longer budget).
       try {
-        const response = await fetch("http://127.0.0.1:1917/voice_model", { signal: AbortSignal.timeout(15000) });
+        const response = await fetch(VOICE_MODEL_URL, { signal: AbortSignal.timeout(15e3) });
         if (response.ok) {
           const direct = await response.json();
-          data = direct?.options?.length ? direct : data;
+          if (Array.isArray(direct?.options) && direct.options.length) data = direct;
         }
-      } catch (_error) {
-        // bridge helper not ready
+      } catch {
       }
     }
     return data;
   }
   async refreshVoiceModel() {
-    const snapshot = this.client.getSnapshot?.();
-    if (!LIVE_CONNECTIONS.has(snapshot?.connection)) {
-      // The composer picker is only meaningful while Live Voice is connected.
-      if (this.state.get().voiceModels.length || this.state.get().voiceModel) {
-        this.update({ voiceModel: "", voiceModels: [], voiceEffective: null });
-      }
+    if (this.voiceRefreshInFlight) return;
+    if (!LIVE_CONNECTIONS.has(this.client.getSnapshot?.()?.connection)) {
+      const { voiceModels, voiceModel } = this.state.get();
+      if (voiceModels.length || voiceModel) this.update({ voiceModel: "", voiceModels: [], voiceEffective: null });
       return;
     }
-    const data = await this.voiceModelGet();
-    if (data && Array.isArray(data.options) && data.options.length) {
-      this.update({ voiceModel: data.current?.model ?? "", voiceModels: data.options, voiceEffective: data.effective ?? null });
+    this.voiceRefreshInFlight = true;
+    try {
+      const data = await this.voiceModelGet();
+      if (data && Array.isArray(data.options) && data.options.length) {
+        this.update({
+          voiceModel: data.current?.model ?? "",
+          voiceModels: data.options,
+          voiceEffective: data.effective ?? null
+        });
+      }
+    } finally {
+      this.voiceRefreshInFlight = false;
     }
   }
   async setVoiceModel(model) {
     if (!model || model === "__local_main__" || model === this.state.get().voiceModel) return;
+    const origin = this.state.get().voiceModels.find((option) => option.id === model)?.origin;
+    const body = origin ? { model, origin } : { model };
     this.update({ voiceModelBusy: true });
     try {
       let data = null;
       try {
-        data = await this.ctx.rest("/voice_model", { method: "POST", body: { model } });
-      } catch (_routeError) {
-        const response = await fetch("http://127.0.0.1:1917/voice_model", {
+        data = await this.ctx.rest("/voice_model", { method: "POST", body });
+      } catch {
+        const response = await fetch(VOICE_MODEL_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model }),
-          signal: AbortSignal.timeout(4000)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15e3)
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         data = await response.json();
@@ -2655,12 +2672,25 @@ var VoiceController = class {
         voiceEffective: effective,
         voiceModelBusy: false
       });
-      this.notify("info", effective?.mode === "main-slot"
-        ? `Fallback voice model: ${current.split("/").pop()} — current session uses Local (main)`
-        : `Local voice model: ${current.split("/").pop()}`);
+      this.notify("info", effective?.mode === "main-slot" ? `Fallback voice model: ${current.split("/").pop()} — current session uses Local (main)` : `Local voice model: ${current.split("/").pop()}`);
     } catch (error) {
       this.update({ voiceModelBusy: false });
       this.notify("danger", errorText(error, "Could not switch the local voice model."));
+    }
+  }
+  // When Live Voice stops, release the voice model's GPU slot (best-effort).
+  // Skipped while main-slot routing is active (the slot belongs to the main model).
+  async unloadVoiceModel() {
+    try {
+      if (!LIVE_CONNECTIONS.has(this.client.getSnapshot?.()?.connection)) return;
+      if (this.state.get().voiceEffective?.mode === "main-slot") return;
+      await fetch(VOICE_MODEL_UNLOAD_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(5e3)
+      });
+    } catch {
     }
   }
   async refreshStatus() {
@@ -2760,7 +2790,17 @@ var VoiceController = class {
       client.on("close", (event) => {
         this.releaseAudio();
         this.requests.clear();
-        this.update({ microphone: false, speaking: false, hearing: false, heard: "", busy: "", pending: [], voiceModel: "", voiceModels: [], voiceEffective: null });
+        this.update({
+          microphone: false,
+          speaking: false,
+          hearing: false,
+          heard: "",
+          busy: "",
+          pending: [],
+          voiceModel: "",
+          voiceModels: [],
+          voiceEffective: null
+        });
         if (event && !event.clean) this.notify("warning", "Voice disconnected. Tasks keep running; start voice again to follow them.");
         void this.refreshStatus();
       })
@@ -2804,25 +2844,6 @@ var VoiceController = class {
     void this.audio?.stopMicrophone({ endTurn: false }).catch(() => void 0);
     void this.unloadVoiceModel();
     return this.run("disconnect", () => this.client.disconnect(reason));
-  }
-
-  // When Live Voice stops, release the voice model's GPU slot (best-effort).
-  // Skipped while main-slot routing is active (the slot belongs to the main model).
-  async unloadVoiceModel() {
-    try {
-      const snapshot = this.client.getSnapshot?.();
-      if (!LIVE_CONNECTIONS.has(snapshot?.connection)) return;
-      const effective = this.state.get().voiceEffective;
-      if (effective?.mode === "main-slot") return;
-      await fetch("http://127.0.0.1:1917/voice_model_unload", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-        signal: AbortSignal.timeout(5000),
-      });
-    } catch {
-      // Best-effort only: Studio idle auto-unload remains the backstop.
-    }
   }
   followChat(sessionId) {
     const { connection } = this.state.get().snapshot;
@@ -2944,8 +2965,6 @@ function VoiceStrip({ voice }) {
   const live = LIVE_CONNECTIONS.has(snapshot.connection);
   const items = taskItems(snapshot);
   const voiceModels = view.voiceModels ?? [];
-  // The picker belongs to an active live session. When the session stops,
-  // clear it from the composer even if a previous refresh still has options.
   const hasPicker = live && voiceModels.length > 0;
   if (!live && !notice && !hasPicker) return null;
   const activeCount = snapshot.activeTasks.length;
@@ -2954,17 +2973,87 @@ function VoiceStrip({ voice }) {
   const hasMicrophone = acceptsPcm(audio?.input);
   const label = !connected ? snapshot.connection === "closing" ? "ending…" : "connecting…" : view.speaking ? "speaking" : view.hearing ? "hearing you…" : view.microphone ? "listening" : hasMicrophone ? "microphone off" : "connected";
   const pushToTalk = audio?.turnDetection === "disabled";
-  const modelPicker = hasPicker ? /* @__PURE__ */ jsxs("label", { title: "Local Unsloth model used for live voice when the main model is cloud-hosted", style: { display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: live ? "0" : "auto", opacity: 0.85 }, children: [
-    view.voiceModelBusy ? "switching…" : "Voice model",
-    /* @__PURE__ */ jsxs("span", { style: { position: "relative", display: "inline-flex", alignItems: "center" }, children: [
-      /* @__PURE__ */ jsx("select", { value: view.voiceEffective?.mode === "main-slot" ? "__local_main__" : view.voiceModel ?? "", disabled: view.voiceModelBusy, onChange: (event) => void voice.setVoiceModel(event.target.value), style: { appearance: "none", WebkitAppearance: "none", MozAppearance: "none", colorScheme: "dark", background: "transparent", color: "inherit", border: 0, borderBottom: "1px solid color-mix(in srgb, currentColor 18%, transparent)", borderRadius: 0, padding: "0 0.85rem 0.05rem 0.1rem", fontSize: "0.75rem", lineHeight: 1.25, outline: "none", boxShadow: "none", maxWidth: "22ch", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap", cursor: "pointer", opacity: 0.85 }, children: (view.voiceEffective?.mode === "main-slot" ? [{ id: "__local_main__", label: "Local (main)", title: view.voiceEffective?.model || "Local (main)" }] : []).concat(voiceModels).map((item) => /* @__PURE__ */ jsx("option", { value: item.id, title: item.title || item.id, style: { background: "#18181b", color: "#ffffff" }, children: item.label || item.id }, item.id)) }),
-      /* @__PURE__ */ jsx("span", { "aria-hidden": true, style: { position: "absolute", right: "0.2rem", top: "50%", transform: "translateY(-55%)", fontSize: "0.55rem", opacity: 0.45, pointerEvents: "none" }, children: "▾" })
-    ] })
-  ] }) : null;
+  const mainSlot = view.voiceEffective?.mode === "main-slot";
+  const pickerOptions = (mainSlot ? [{ id: "__local_main__", label: "Local (main)", title: view.voiceEffective?.model || "Local (main)" }] : []).concat(voiceModels);
+  const modelPicker = hasPicker ? /* @__PURE__ */ jsxs(
+    "label",
+    {
+      title: "Local model used for live voice when the main model is cloud-hosted",
+      style: { display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: live ? "0" : "auto", opacity: 0.85 },
+      children: [
+        view.voiceModelBusy ? "switching…" : "Voice model",
+        /* @__PURE__ */ jsxs("span", { style: { position: "relative", display: "inline-flex", alignItems: "center" }, children: [
+          /* @__PURE__ */ jsx(
+            "select",
+            {
+              value: mainSlot ? "__local_main__" : view.voiceModel ?? "",
+              disabled: view.voiceModelBusy,
+              onChange: (event) => void voice.setVoiceModel(event.target.value),
+              style: {
+                appearance: "none",
+                WebkitAppearance: "none",
+                MozAppearance: "none",
+                colorScheme: "dark",
+                background: "transparent",
+                color: "inherit",
+                border: 0,
+                borderBottom: "1px solid color-mix(in srgb, currentColor 18%, transparent)",
+                borderRadius: 0,
+                padding: "0 0.85rem 0.05rem 0.1rem",
+                fontSize: "0.75rem",
+                lineHeight: 1.25,
+                outline: "none",
+                boxShadow: "none",
+                maxWidth: "22ch",
+                textOverflow: "ellipsis",
+                overflow: "hidden",
+                whiteSpace: "nowrap",
+                cursor: "pointer",
+                opacity: 0.85
+              },
+              children: pickerOptions.map((item) => /* @__PURE__ */ jsx(
+                "option",
+                {
+                  value: item.id,
+                  title: item.title || item.label || item.id,
+                  style: { background: "#18181b", color: "#ffffff" },
+                  children: item.label || item.id
+                },
+                item.id
+              ))
+            }
+          ),
+          /* @__PURE__ */ jsx(
+            "span",
+            {
+              "aria-hidden": "true",
+              style: {
+                position: "absolute",
+                right: "0.2rem",
+                top: "50%",
+                transform: "translateY(-55%)",
+                fontSize: "0.55rem",
+                opacity: 0.45,
+                pointerEvents: "none"
+              },
+              children: "▾"
+            }
+          )
+        ] })
+      ]
+    }
+  ) : null;
   return /* @__PURE__ */ jsxs("div", { role: "region", "aria-label": "Live Voice", style: { display: "grid", gap: "0.25rem", padding: "0.375rem 0.5rem", fontSize: "0.75rem" }, children: [
     live || hasPicker ? /* @__PURE__ */ jsxs("div", { style: { display: "flex", alignItems: "center", gap: "0.375rem", flexWrap: "wrap" }, children: [
       live ? /* @__PURE__ */ jsx("span", { role: "status", style: { fontWeight: 500 }, children: `Live Voice · ${label}` }) : null,
-      live && view.heard ? /* @__PURE__ */ jsx("span", { style: { opacity: 0.7, maxWidth: "28ch", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: view.heard, children: `“${view.heard}”` }) : null,
+      live && view.heard ? /* @__PURE__ */ jsx(
+        "span",
+        {
+          style: { opacity: 0.7, maxWidth: "28ch", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+          title: view.heard,
+          children: `“${view.heard}”`
+        }
+      ) : null,
       live && connected && pushToTalk && view.microphone ? /* @__PURE__ */ jsx("span", { style: { opacity: 0.7 }, children: "Turn the microphone off to send." }) : null,
       live ? /* @__PURE__ */ jsx("span", { style: { flex: 1 } }) : null,
       live && items.length ? /* @__PURE__ */ jsx(
@@ -3003,7 +3092,6 @@ function VoiceStrip({ voice }) {
     ] }) : null
   ] });
 }
-
 var hermes_live_desktop_default = {
   id: PLUGIN_ID,
   name: "Live Voice",
