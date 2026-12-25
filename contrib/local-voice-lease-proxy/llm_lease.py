@@ -74,18 +74,21 @@ USE_STUDIO = BACKEND in ("unsloth", "studio")
 
 # -- direct llama-server -----------------------------------------------------
 def _llama_exe() -> pathlib.Path:
-    """Unsloth's llama.cpp build: MSVC ``Release`` layout on Windows, plain
-    ``bin`` layout on Linux/macOS. ``$VOICE_LLAMA_EXE`` wins."""
+    """Unsloth's llama.cpp build. ``$VOICE_LLAMA_EXE`` wins; otherwise any
+    ``llama-server*`` under ``~/.unsloth/llama.cpp/build`` -- discovered by
+    glob, preferring the exact ``llama-server[.exe]`` names."""
     env = os.environ.get("VOICE_LLAMA_EXE")
     if env:
         return pathlib.Path(env)
     root = pathlib.Path.home() / ".unsloth" / "llama.cpp"
-    candidates = [root / "build" / "bin" / "Release" / "llama-server.exe",
-                  root / "build" / "bin" / "llama-server"]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return candidates[0]
+    found = sorted((root / "build").glob("**/llama-server*"))
+    for preferred in ("llama-server.exe", "llama-server"):
+        for cand in found:
+            if cand.name == preferred:
+                return cand
+    if found:
+        return found[0]
+    return root / "build" / "bin" / "Release" / "llama-server.exe"
 
 
 LLAMA_EXE = _llama_exe()

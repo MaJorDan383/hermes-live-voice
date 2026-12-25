@@ -44,10 +44,13 @@ LOGS = HERMES_HOME / "cache" / "scratch" / "voice_bridge"
 
 def _venv_python(venv_root: pathlib.Path) -> pathlib.Path:
     """The venv's interpreter: ``Scripts`` on Windows, ``bin`` elsewhere."""
-    for rel in ("Scripts/python.exe", "Scripts/python", "bin/python", "bin/python3"):
+    for rel in ("Scripts/python.exe", "Scripts/python"):
         cand = venv_root / rel
         if cand.is_file():
             return cand
+    matches = sorted((venv_root / "bin").glob("python*"))
+    if matches:
+        return matches[0]
     return venv_root / ("Scripts/python.exe" if _IS_WIN else "bin/python")
 
 
@@ -56,16 +59,25 @@ MODEL_DIR = HERMES_HOME / "models" / "zonos3-mini"
 
 
 def _zonos_server() -> pathlib.Path:
-    """The built zonos3-server: ``$ZONOS_SERVER`` wins, else the checkout builds."""
+    """The built zonos3-server: ``$ZONOS_SERVER`` wins, then PATH, then any
+    ``build*/`` under the ggml checkout -- discovered by glob, not guessed."""
     env = os.environ.get("ZONOS_SERVER")
     if env:
         return pathlib.Path(env)
     name = "zonos3-server.exe" if _IS_WIN else "zonos3-server"
+    on_path = shutil.which(name)
+    if on_path:
+        return pathlib.Path(on_path)
     base = pathlib.Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml"
-    for d in ("build-cuda", "build-linux", "build-metal"):
-        if (base / d / name).is_file():
-            return base / d / name
-    return base / ("build-cuda" if _IS_WIN else "build-metal") / name
+    builds = sorted(base.glob(f"build*/{name}"))
+    if builds:
+        return builds[0]
+    installed = sorted((pathlib.Path.home() / ".local" / "share" / "zonos3").rglob(name))
+    if installed:
+        return installed[0]
+    # Nothing found: name the conventional CUDA build so the error points
+    # somewhere sensible. ggml build dirs are backend-named, not OS-named.
+    return base / "build-cuda" / name
 
 
 ZONOS = _zonos_server()
@@ -82,6 +94,14 @@ def _live_cli() -> pathlib.Path:
     if _IS_WIN:
         return home / "AppData" / "Roaming" / "npm" / "node_modules" / \
             "hermes-live-voice" / "dist" / "cli.js"
+    # Ask npm where its global root is, rather than guessing its layout.
+    try:
+        root = subprocess.run(["npm", "root", "-g"], capture_output=True,
+                              text=True, timeout=15).stdout.strip()
+        if root and (pathlib.Path(root) / "hermes-live-voice" / "dist" / "cli.js").is_file():
+            return pathlib.Path(root) / "hermes-live-voice" / "dist" / "cli.js"
+    except Exception:  # noqa: BLE001 - fall through to candidate dirs
+        pass
     for cand in (home / ".npm-global" / "lib" / "node_modules" / "hermes-live-voice",
                  pathlib.Path("/usr/local/lib/node_modules/hermes-live-voice"),
                  home / ".local" / "lib" / "node_modules" / "hermes-live-voice"):
@@ -386,12 +406,10 @@ def _hermes_web_tools_runtime() -> tuple[str, str] | None:
             key=lambda t: t[0].stat().st_mtime, reverse=True)
     else:
         # Unix: the Hermes venv's site-packages holds the agent package.
-        for pattern in ("installs/*/environments/*/venv/bin/python",
-                        "installs/*/environments/*/venv/bin/python3"):
-            for python in HERMES_HOME.glob(pattern):
-                root = _venv_site_packages(python)
-                if root is not None:
-                    candidates.append((python, root))
+        for python in HERMES_HOME.glob("installs/*/environments/*/venv/bin/python*"):
+            root = _venv_site_packages(python)
+            if root is not None:
+                candidates.append((python, root))
         candidates.sort(key=lambda t: t[0].stat().st_mtime, reverse=True)
     for python, root in candidates[:6]:
         try:
