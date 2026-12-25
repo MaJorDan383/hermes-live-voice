@@ -4,6 +4,15 @@
 
 ### MaJorDan383 fork additions
 
+- **Fix picker hidden after switching / when 8765 flapped (2026-12-25).** Two bugs: (1) the picker
+  refresh used a 2.5 s `fetch` timeout while `/voice_model` can take ~8 s (probe/catalog on a cold
+  machine), so the response landed after the abort and `voiceModels` stayed empty forever; timeout
+  raised to 8 s. (2) refresh only ran on the periodic poll, which was skipped while a connection was
+  already live — so after a start/stop cycle or a reconnecting gateway the list was never filled.
+  Added an immediate refresh on the subscribe transition into a live connection, and the close
+  handler now clears `voiceModel/voiceModels/voiceEffective` so the picker disappears when the
+  session truly stops instead of lingering stale. `node --check` passes.
+
 - **Any OpenAI-compatible server as the voice LLM (2026-12-25).** `voice_settings` gained
   auto-detection of running OpenAI-compatible servers (`GET /v1/models`): explicit entries in
   `VOICE_LLM_OPENAI_ENDPOINTS` (`url|key@model`), plus well-known local ports (llama.cpp 8080,

@@ -2600,7 +2600,7 @@ var VoiceController = class {
       // plugin API route may not be loaded yet; bridge web-tools helper serves it locally
     }
     try {
-      const response = await fetch("http://127.0.0.1:1917/voice_model", { signal: AbortSignal.timeout(2500) });
+      const response = await fetch("http://127.0.0.1:1917/voice_model", { signal: AbortSignal.timeout(8000) });
       if (response.ok) return await response.json();
     } catch (_error) {
       // bridge helper not ready
@@ -2706,7 +2706,11 @@ var VoiceController = class {
       this.update({ pending: [...this.requests.values()] });
     };
     this.clientListeners = [
-      client.subscribe((snapshot) => this.update({ snapshot })),
+      client.subscribe((snapshot) => {
+        const wasLive = LIVE_CONNECTIONS.has(this.state.get().snapshot?.connection);
+        this.update({ snapshot });
+        if (!wasLive && LIVE_CONNECTIONS.has(snapshot?.connection)) void this.refreshVoiceModel();
+      }),
       client.on("audio.output", (message) => {
         this.audio?.play(message).catch((error) => this.notify("danger", errorText(error, "The reply could not be played.")));
       }),
@@ -2748,7 +2752,7 @@ var VoiceController = class {
       client.on("close", (event) => {
         this.releaseAudio();
         this.requests.clear();
-        this.update({ microphone: false, speaking: false, hearing: false, heard: "", busy: "", pending: [] });
+        this.update({ microphone: false, speaking: false, hearing: false, heard: "", busy: "", pending: [], voiceModel: "", voiceModels: [], voiceEffective: null });
         if (event && !event.clean) this.notify("warning", "Voice disconnected. Tasks keep running; start voice again to follow them.");
         void this.refreshStatus();
       })
