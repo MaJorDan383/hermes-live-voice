@@ -2790,7 +2790,27 @@ var VoiceController = class {
   }
   stop(reason = "ended from Hermes Desktop") {
     void this.audio?.stopMicrophone({ endTurn: false }).catch(() => void 0);
+    void this.unloadVoiceModel();
     return this.run("disconnect", () => this.client.disconnect(reason));
+  }
+
+  // When Live Voice stops, release the voice model's GPU slot (best-effort).
+  // Skipped while main-slot routing is active (the slot belongs to the main model).
+  async unloadVoiceModel() {
+    try {
+      const snapshot = this.client.getSnapshot?.();
+      if (!LIVE_CONNECTIONS.has(snapshot?.connection)) return;
+      const effective = this.state.get().voiceEffective;
+      if (effective?.mode === "main-slot") return;
+      await fetch("http://127.0.0.1:1917/voice_model_unload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Best-effort only: Studio idle auto-unload remains the backstop.
+    }
   }
   followChat(sessionId) {
     const { connection } = this.state.get().snapshot;

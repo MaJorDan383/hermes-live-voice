@@ -4,6 +4,15 @@
 
 ### MaJorDan383 fork additions
 
+- **Unload the voice model when Live Voice stops (2026-12-24).** Tapping the lightning bolt to end a
+  session now fires a best-effort `POST http://127.0.0.1:1917/voice_model_unload` (desktop
+  `voice.stop()` → `unloadVoiceModel()`, skipped when main-slot routing is active since that slot
+  belongs to the main model). The new bridge route calls `llm_lease.LEASE.stop()`, which releases the
+  lease-owned Studio model (`/api/inference/unload`) and stops the direct llama-server fallback.
+  Verified: route 200 + web-tools log line; end-to-end with a lease-owned stand-in model, Studio
+  `loaded` went `['AtomicChat/LFM3-1.7B-Uncensored-GGUF']` → `[]`. Non-lease-owned models are
+  intentionally left alone (Studio idle auto-unload stays the backstop).
+
 - **Fix "invalid client message" on session start (2026-12-24).** Desktop `plugin.js` sent
   `session.start` with a `features: ["main_chat_relay"]` field, but gateway protocol v6
   `SessionStartMessageSchema` is `.strict()` and rejects unknown keys, so every activation failed
