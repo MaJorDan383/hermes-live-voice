@@ -79,14 +79,19 @@ def current() -> dict:
     else:
         variant = _clean_variant(os.environ.get("VOICE_LLM_STUDIO_VARIANT", DEFAULT_VARIANT))
     ctx = _clean_ctx(data.get("ctx") if data.get("ctx") is not None else DEFAULT_CTX)
-    return {"model": model, "variant": variant, "ctx": ctx, "source": source}
+    origin = str(data.get("origin") or "").strip().rstrip("/")
+    return {"model": model, "variant": variant, "ctx": ctx, "origin": origin, "source": source}
 
 
-def set_choice(model: str, variant: str | None = None, ctx: int | None = None) -> dict:
+def set_choice(model: str, variant: str | None = None, ctx: int | None = None,
+               origin: str | None = None) -> dict:
     """Persist a new voice model choice. Returns the resulting current dict.
 
     ``variant=None`` stores an empty variant so Studio picks the model's own
     default quantization instead of reusing another model's Q4_K_M label.
+    ``origin`` pins the OpenAI-compatible server serving ``model`` (picker
+    selection from a detected server); without it the model is assumed to live
+    in Unsloth Studio.
     """
     cleaned = _clean_model(model)
     if not cleaned:
@@ -97,6 +102,7 @@ def set_choice(model: str, variant: str | None = None, ctx: int | None = None) -
             "model": cleaned,
             "variant": _clean_variant(variant) if variant is not None else "",
             "ctx": _clean_ctx(ctx if ctx is not None else current()["ctx"]),
+            "origin": (origin or "").strip().rstrip("/") or None,
             "updatedAt": time.time(),
         }
         tmp = STATE_FILE.with_suffix(".json.tmp")
@@ -310,8 +316,27 @@ def options_info() -> dict:
     cur = current()
     catalog = _unsloth_plugin_catalog()
     if catalog:
-        ids = [o["id"] for o in catalog]
-        if cur["model"] not in ids:
+        # Generic OpenAI-compatible servers still get a section: a model served
+        # by LM Studio/Ollama/vLLM/llama-server is usable even when it is not in
+        # the Unsloth catalogue.
+        try:
+            for server in discover_openai_compatible_servers():
+                for mid in server.get("models", []):
+                    if any(o["id"] == mid for o in catalog):
+                        continue
+                    catalog.append({
+                        "id": mid,
+                        "label": f"{mid} ({_server_label(server)})",
+                        "raw": mid,
+                        "resident": True,
+                        "engine": "openai-compat",
+                        "origin": server["origin"],
+                    })
+                if cur["model"] in server.get("models", []):
+                    cur = {**cur, "engine": "openai-compat", "origin": server["origin"]}
+        except Exception:
+            pass
+        if cur["model"] not in [o["id"] for o in catalog]:
             catalog.insert(0, {"id": cur["model"], "label": cur["model"].split("/")[-1], "raw": cur["model"], "resident": False})
         return {"current": cur, "options": catalog, "state_file": str(STATE_FILE),
                 "source": "unsloth-plugin-catalog", "effective": _effective_info(cur)}
@@ -348,8 +373,149 @@ def options_info() -> dict:
         entry = inv.get(model_id) or {}
         label = str(entry.get("display_name") or model_id)
         options.append({"id": model_id, "label": label, "raw": model_id, "resident": model_id in loaded})
+    # Generic OpenAI-compatible servers (LM Studio, Ollama, vLLM, llama-server
+    # started by hand, ...) detected on this machine: their advertised models
+    # become picker options grouped with an engine label.
+    try:
+        for server in discover_openai_compatible_servers():
+            for mid in server.get("models", []):
+                if mid in ids:
+                    continue
+                ids.append(mid)
+                options.append({
+                    "id": mid,
+                    "label": f"{mid} ({_server_label(server)})",
+                    "raw": mid,
+                    "resident": True,
+                    "engine": "openai-compat",
+                    "origin": server["origin"],
+                })
+            if cur["model"] in server.get("models", []) and not any(
+                o["id"] == cur["model"] and o.get("engine") == "openai-compat" for o in options
+            ):
+                cur = {**cur, "engine": "openai-compat", "origin": server["origin"]}
+    except Exception:
+        pass
     return {"current": cur, "options": options, "state_file": str(STATE_FILE),
             "source": "computed", "effective": _effective_info(cur)}
+
+
+def _server_label(server: dict) -> str:
+    origin = server.get("origin", "")
+    port = origin.rsplit(":", 1)[-1]
+    for label, known_port in _KNOWN_LOCAL_PORTS:
+        if str(known_port) == port:
+            return label
+    return origin.replace("http://", "")
+
+
+
+# --------------------------------------------------------------------------
+# generic OpenAI-compatible endpoints (auto-detected running servers)
+# --------------------------------------------------------------------------
+_OPENAI_COMPAT_ENV = "VOICE_LLM_OPENAI_ENDPOINTS"  # "http://host:port[/v1]|model@url|..."
+_DISC_CACHE: dict = {"at": 0.0, "servers": []}
+_DISC_LOCK = threading.Lock()
+_DISC_TTL_S = 10.0
+
+_KNOWN_LOCAL_PORTS = (
+    ("llama.cpp", 8080), ("strata", 8080), ("vllm", 8000), ("sglang", 30000),
+    ("ollama", 11434), ("lmstudio", 1234), ("llama-server", 18435),
+)
+
+
+def _env_endpoints() -> list[dict]:
+    """Explicit endpoints from VOICE_LLM_OPENAI_ENDPOINTS.
+
+    Format: comma-separated entries. Each entry is
+      - "http://127.0.0.1:8000/v1"                (discover models via /models)
+      - "http://127.0.0.1:8000/v1@MyModel"        (fixed model id)
+      - "http://127.0.0.1:8000/v1|sk-secret"      (bearer key)
+    """
+    raw = (os.environ.get(_OPENAI_COMPAT_ENV) or "").strip()
+    if not raw:
+        return []
+    out: list[dict] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        key = ""
+        if "|" in part:
+            part, key = part.split("|", 1)
+            part, key = part.strip(), key.strip()
+        model = ""
+        if "@" in part:
+            part, model = part.split("@", 1)
+            part, model = part.strip(), model.strip()
+        if not part.startswith("http"):
+            continue
+        base = part.rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        out.append({"kind": "openai-compat", "origin": base[:-3], "base": base,
+                    "key": key, "fixed_model": model})
+    return out
+
+
+def _probe_openai_models(base: str, key: str, timeout: float = 1.2) -> list[str]:
+    req = urllib.request.Request(base + "/models")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return [m.get("id") for m in (data.get("data") or [])
+                if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id")]
+    except Exception:
+        return []
+
+
+def discover_openai_compatible_servers(force: bool = False) -> list[dict]:
+    """Running OpenAI-compatible servers we can use as the voice LLM.
+
+    Detection order: explicit VOICE_LLM_OPENAI_ENDPOINTS entries, then the
+    well-known local ports. Each server must answer GET /v1/models; the model
+    ids it advertises become picker options. Cached briefly.
+    """
+    now = time.monotonic()
+    with _DISC_LOCK:
+        if not force and _DISC_CACHE["at"] and (now - _DISC_CACHE["at"]) < _DISC_TTL_S:
+            return list(_DISC_CACHE["servers"])
+    servers: list[dict] = []
+    seen: set[str] = set()
+    for ep in _env_endpoints():
+        ids = ([ep["fixed_model"]] if ep["fixed_model"]
+               else _probe_openai_models(ep["base"], ep["key"]))
+        if ids:
+            servers.append({**ep, "models": ids})
+            seen.add(ep["origin"])
+    for _label, port in _KNOWN_LOCAL_PORTS:
+        origin = f"http://127.0.0.1:{port}"
+        if origin in seen:
+            continue
+        ids = _probe_openai_models(origin + "/v1", "")
+        if ids:
+            servers.append({"kind": "openai-compat", "origin": origin,
+                            "base": origin + "/v1", "key": "", "fixed_model": "",
+                            "models": ids})
+            seen.add(origin)
+    with _DISC_LOCK:
+        _DISC_CACHE.update(at=now, servers=servers)
+    return list(servers)
+
+
+def openai_server_for(model_id: str) -> dict | None:
+    """The server serving this model id: the pinned origin from the picker
+    selection first, then a fresh discovery probe."""
+    pinned = (current().get("origin") or "").strip()
+    if pinned and model_id:
+        return {"kind": "openai-compat", "origin": pinned, "base": pinned + "/v1",
+                "key": "", "fixed_model": "", "models": [model_id]}
+    for server in discover_openai_compatible_servers(force=True):
+        if model_id in server.get("models", []):
+            return server
+    return None
 
 
 if __name__ == "__main__":

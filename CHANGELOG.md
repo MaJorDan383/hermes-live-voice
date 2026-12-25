@@ -4,6 +4,19 @@
 
 ### MaJorDan383 fork additions
 
+- **Any OpenAI-compatible server as the voice LLM (2026-12-25).** `voice_settings` gained
+  auto-detection of running OpenAI-compatible servers (`GET /v1/models`): explicit entries in
+  `VOICE_LLM_OPENAI_ENDPOINTS` (`url|key@model`), plus well-known local ports (llama.cpp 8080,
+  vLLM 8000, SGLang 30000, Ollama 11434, LM Studio 1234, hand-started llama-server 18435).
+  Detected models appear in the composer picker labelled with the engine/port and carry their
+  server origin; selecting one pins `origin` in `voice_model.json`. The lease then skips Studio
+  entirely for that model (`ensure()` detects the compat server; the proxy forwards there with an
+  optional bearer), and the bolt-stop unload is a no-op for foreign servers. Studio/Unsloth path
+  unchanged. Verified end-to-end with a fake OpenAI server: picker listed `tiny-fake-7b (…:18123)`,
+  selecting it pinned the origin, `POST :18436/v1/chat/completions` returned the fake server's
+  reply (`model: tiny-fake-7b, content: fake-ok`) with zero Studio load attempts. Reset restores
+  the Studio default.
+
 - **Never preload a second Unsloth voice model when the main model is local (2026-12-24).**
   `run_serve` already resolved local main engines for routing, but the fallback preload path could
   race with session binding/cache resolution and load the selected Unsloth voice model anyway.

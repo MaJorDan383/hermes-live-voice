@@ -254,6 +254,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._send(400, {"ok": False, "error": "invalid_json"})
             return
+        if self.path == "/voice_model_unload":
+            try:
+                import llm_lease
+
+                llm_lease.LEASE.stop()
+                _log("voice model unloaded (studio slot released) via /voice_model_unload")
+                self._send(200, {"ok": True, "unloaded": True})
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            return
         if self.path == "/voice_model":
             try:
                 import voice_settings as vs
@@ -268,7 +278,8 @@ class _Handler(BaseHTTPRequestHandler):
                         return
                     variant = body.get("variant") if isinstance(body.get("variant"), str) else None
                     ctx = body.get("ctx") if isinstance(body.get("ctx"), (int, float)) else None
-                    cur = vs.set_choice(model, variant=variant, ctx=ctx)
+                    origin = body.get("origin") if isinstance(body.get("origin"), str) else None
+                    cur = vs.set_choice(model, variant=variant, ctx=ctx, origin=origin)
                     payload = {"ok": True, **vs.options_info()}
                 _log(f"voice model set -> {payload['current']['model']} (source={payload['current']['source']})")
                 self._send(200, payload)

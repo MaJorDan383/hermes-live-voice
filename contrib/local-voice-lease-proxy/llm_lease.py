@@ -254,6 +254,8 @@ class StudioLlmLease:
         # and aborts when a new call needs the GPU back.
         self._call_seq = 0
         self._preload_guard = threading.Lock()
+        self._compat_origin: str = ""
+        self._compat_key: str = ""
 
     @property
     def _key(self) -> str:
@@ -387,6 +389,22 @@ class StudioLlmLease:
         with self._lock:
             sel = voice_settings.current()
             model, variant = sel["model"], sel["variant"]
+            # A generic OpenAI-compatible server (LM Studio, Ollama, vLLM, a
+            # hand-started llama-server, ...) already serves this model: nothing
+            # to load or own, the proxy forwards to it directly.
+            try:
+                server = voice_settings.openai_server_for(model)
+            except Exception:
+                server = None
+            if server is not None:
+                self._active = False
+                self._owned_model = None
+                self.last_used = time.time()
+                self._compat_origin = server["origin"]
+                self._compat_key = server.get("key") or ""
+                return True
+            self._compat_origin = ""
+            self._compat_key = ""
             if self._direct._alias != model:
                 if self._direct_active:
                     self._direct.stop()
@@ -849,9 +867,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             body = _ensure_non_system_turn(body)
             if target is not None:
                 body = _retarget_body(body, target["model"])
-            elif USE_STUDIO:
-                # Keep the request model id aligned with the selected Studio model so
-                # Studio can never fall back to the pipeline's original default model.
+            else:
+                # Keep the request model id aligned with the selected model so the
+                # upstream (Studio or a generic OpenAI-compatible server) can never
+                # fall back to the pipeline's original default model.
                 try:
                     body = _retarget_body(body, voice_settings.current()["model"])
                 except Exception:
@@ -890,6 +909,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if target.get("key"):
                 headers["Authorization"] = f"Bearer {target['key']}"
             url = target["origin"].rstrip("/") + self.path
+        elif getattr(LEASE, "_compat_origin", ""):
+            # A detected OpenAI-compatible server owns this voice model.
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            if getattr(LEASE, "_compat_key", ""):
+                headers["Authorization"] = f"Bearer {LEASE._compat_key}"
+            url = LEASE._compat_origin.rstrip("/") + self.path
         elif USE_STUDIO:
             # The pipeline sends a placeholder bearer; Studio needs its own API key.
             headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
