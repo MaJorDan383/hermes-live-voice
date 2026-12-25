@@ -557,7 +557,18 @@ class StudioLlmLease:
 
     # -- preload -----------------------------------------------------------
     def preload(self) -> None:
-        """Warm the voice model in the background when a voice session opens."""
+        """Warm a separate voice model only when no local main slot exists.
+
+        The session-update hook already avoids this call for a resolved local
+        main engine; this second guard covers races and any future caller.
+        """
+        try:
+            import main_slot
+            if main_slot.resolve_target(force=True):
+                log.info("llm lease preload skipped: local main engine has a parallel slot")
+                return
+        except Exception:
+            pass
         if self._preload_guard.acquire(blocking=False):
             threading.Thread(target=self._preload_run, daemon=True,
                              name="llm-lease-preload").start()
@@ -824,7 +835,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         target = None
         if is_chat:
             try:
-                target = main_slot.resolve_target()
+                # Force a fresh resolution at the start of each turn. A stale
+                # 2-second cache must never cause a local main model to load a
+                # second Unsloth voice model during activation.
+                target = main_slot.resolve_target(force=True)
             except Exception as exc:  # noqa: BLE001 - fall back to the leased voice model
                 log.debug("main slot resolve failed: %s", exc)
                 target = None

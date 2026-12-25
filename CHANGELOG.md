@@ -4,6 +4,16 @@
 
 ### MaJorDan383 fork additions
 
+- **Never preload a second Unsloth voice model when the main model is local (2026-12-24).**
+  `run_serve` already resolved local main engines for routing, but the fallback preload path could
+  race with session binding/cache resolution and load the selected Unsloth voice model anyway.
+  `llm_lease.preload()` now has a defensive fresh `main_slot.resolve_target(force=True)` guard, and
+  the proxy force-refreshes main-slot resolution before every chat request. When the focused main
+  session is served by Unsloth, Strata, Hermes llama.cpp, or a future resolver backend, the voice
+  request uses that engine's parallel slot and does not call `LEASE.ensure()`; the separate voice
+  model is loaded only when no reachable local main engine exists (e.g. cloud main). Py-compile
+  passed; changes mirrored in `contrib/local-voice-lease-proxy/llm_lease.py`.
+
 - **Unload the voice model when Live Voice stops (2026-12-24).** Tapping the lightning bolt to end a
   session now fires a best-effort `POST http://127.0.0.1:1917/voice_model_unload` (desktop
   `voice.stop()` → `unloadVoiceModel()`, skipped when main-slot routing is active since that slot
