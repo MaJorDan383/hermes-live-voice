@@ -53,6 +53,35 @@ Open **Tasks** above the composer to see progress and results. Ending voice does
 
 Local voice runs [Hugging Face speech-to-speech](https://github.com/huggingface/speech-to-speech) on your Mac, so speech recognition and synthesis need no provider key. The first setup downloads the models; latency depends on free memory. Other platforms can point the gateway at their own speech-to-speech server. See [setup](docs/setup.md#local-voice).
 
+## Local voice stack (fork additions)
+
+This fork adds a fully local voice path on Windows/CUDA — no cloud provider anywhere
+in the loop. The gateway (`:8788`) talks to a local speech-to-speech pipeline
+(`:8765`), whose TTS goes through an emotion proxy (`:1918`) to ZONOS3-Mini
+(`:1919`). Each piece lives in `contrib/`:
+
+- **LLM lease proxy** (`local-voice-lease-proxy/`, `:18436`) — routes the pipeline's
+  Chat Completions calls to Unsloth Studio (auto-switch loads the selected voice
+  model as an API model; Studio's own idle auto-unload owns residency) or, when the
+  focused Hermes session runs a local main model, to a **main-model parallel slot**
+  (`local-voice-main-slot/`) riding an extra decode slot of the already-resident
+  model instead of leasing a separate one.
+- **Think filter** (`local-voice-think-filter/`) — the voice LLM may reason freely
+  under its own Unsloth/Studio settings, but only the final reply is forwarded to
+  TTS; `<think>`/harmony-channel reasoning blocks are stripped stream-safely.
+- **Voice model picker** (`local-voice-voice-model/`) — when the main model is
+  cloud-hosted, the middle model is leased in Unsloth Studio and chosen live from
+  the composer strip / CLI / bridge endpoint, no env edit or restart.
+- **Voiceprint gate** (`local-voice-voiceprint/`) — ECAPA-TDNN speaker
+  verification against an enrolled voiceprint, so the model cannot interrupt
+  itself through its own speaker echo while the enrolled user still can barge in.
+- **Web tools helper** (`local-voice-web-tools/`, `:1917`) — `web_search` /
+  `web_fetch` for the voice gateway, backed by Hermes Agent's own keyless web
+  backends instead of the pipeline's external tools.
+- **ZONOS idle unload** (`local-voice-zonos-idle-unload/`) — the engine warms on
+  real use and stops when no TTS request has touched it for the `zonos3-tts`
+  plugin's idle setting, instead of staying hot behind an always-on watchdog.
+
 ## How it works
 
 The voice provider handles speech and turn-taking. Hermes owns the conversation, memory, tools, and task execution. A small gateway between them keeps task progress and results on disk.
