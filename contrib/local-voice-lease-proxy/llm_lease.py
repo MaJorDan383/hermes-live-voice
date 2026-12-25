@@ -66,6 +66,8 @@ log = logging.getLogger("llm_lease")
 HERMES_HOME = pathlib.Path(os.environ.get(
     "HERMES_HOME", r"C:\Users\MaJor\AppData\Local\hermes"))
 BACKEND = os.environ.get("VOICE_LLM_BACKEND", "unsloth").strip().lower()
+_VARIANTLESS_OK: set[str] = set()
+
 USE_STUDIO = BACKEND in ("unsloth", "studio")
 
 # -- direct llama-server -----------------------------------------------------
@@ -342,6 +344,22 @@ class StudioLlmLease:
         return False
 
     # -- lifecycle ---------------------------------------------------------
+    def _api_load_variantless(self, model: str) -> bool:
+        """True once a variantless load attempt succeeded for ``model``."""
+        try:
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": "warm"}],
+                "max_tokens": 1,
+            }
+            r = self._post("/v1/chat/completions", payload, timeout=60.0)
+            if r is not None and 200 <= r[0] < 300:
+                _VARIANTLESS_OK.add(model)
+                return True
+        except Exception:
+            pass
+        return False
+
     def _api_load(self, model: str, variant: str) -> tuple[int | None, str]:
         """Load through Studio's OpenAI auto-switch: an API load, not a UI pin.
 
@@ -358,6 +376,13 @@ class StudioLlmLease:
         Returns ``(status_code | None, detail)``; ``None`` means no response.
         """
         target = f"{model}:{variant}" if variant else model
+        if target != model and target not in _VARIANTLESS_OK:
+            # Newer Studio builds reject the ":variant" suffix with 404
+            # "not downloaded" even when the base model is cached — retry
+            # without the suffix and remember it for this session.
+            probe = f"{model}" if self._api_load_variantless(model) else target
+            if probe != target:
+                target = probe
         payload = {
             "model": target,
             "messages": [{"role": "user", "content": "warm up"}],
