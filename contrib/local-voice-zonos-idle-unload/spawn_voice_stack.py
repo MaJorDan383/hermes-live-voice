@@ -92,7 +92,9 @@ def _live_cli() -> pathlib.Path:
 
 
 LIVE_CLI = _live_cli()
-STATE_LOCK = HERMES_HOME / "hermes-live" / "tasks-v1.json.lock"
+# The CLI's task-store lock lives home-relative (``~/.hermes``) on every OS,
+# not under HERMES_HOME -- keep this exactly as it was.
+STATE_LOCK = pathlib.Path.home() / ".hermes" / "hermes-live" / "tasks-v1.json.lock"
 LAUNCHER_LOG = LOGS / "stack_launcher.log"
 WEB_TOOLS_PORT = 1917
 WEB_TOOLS_SCRIPT = BRIDGE / "hermes_web_tools_server.py"

@@ -165,11 +165,24 @@ def install_preload_hook() -> None:
             except Exception as exc:  # noqa: BLE001 - ensure is best effort
                 print(f"voice stack ensure failed: {exc}", flush=True)
             try:
+                import voiceprint_gate as _vpgate
+                if _vpgate._GATE is None and _vpgate.is_enrolled():
+                    # load the ECAPA speaker model in the background now so the
+                    # first utterance does not block VAD while the CPU warms.
+                    import threading as _threading
+                    _threading.Thread(target=_vpgate.get_gate, daemon=True,
+                                      name="voiceprint-preload").start()
+            except Exception:
+                pass
+            try:
                 import main_slot as _main_slot
                 _slot = _main_slot.resolve_target()
             except Exception:
                 _slot = None
             if _slot:
+                # A local main engine already supplies the voice LLM through its
+                # parallel slot. Never preload or load the separately selected
+                # Unsloth voice model in this case.
                 print(f"voice LLM: routing to {_slot['kind']} parallel slot of {_slot['model']} at {_slot['origin']}", flush=True)
             else:
                 llm_lease.preload()
