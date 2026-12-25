@@ -231,7 +231,10 @@ async function mountDesktop({ chatId = "chat_1", mint = "webapp", status, tasks 
         const method = options?.method ?? "GET";
         voiceCalls.push({ method, body: options?.body });
         if (method !== "POST") return voiceModel ?? { options: [] };
-        return { ok: true, ...voiceModel, current: { ...voiceModel.current, model: options.body.model } };
+        return {
+          ok: true, ...voiceModel,
+          current: { ...voiceModel.current, model: options.body.model, origin: options.body.origin ?? "" },
+        };
       }
       expect(path).toBe("/status");
       return status ?? { configured: true, reachable: true, ready: true };

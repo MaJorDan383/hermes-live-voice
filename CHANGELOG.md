@@ -18,7 +18,8 @@
   of the raw model id.
   *Selecting a detected server pins its origin end to end*: renderer sends `origin` with the
   POST when the chosen option carries one; `plugin_api.py` validates and forwards it (http(s)
-  URL, ≤300 chars).
+  URL, ≤300 chars). If the proxy answers without the pinned origin (an older mounted proxy
+  drops the field), the renderer re-POSTs straight to the bridge.
   *Discovery cache fix* (`voice_settings.py`): the active-origin cache refreshed its timestamp on
   every call, so with no server active nothing was re-probed while requests kept arriving. A full
   probe of all known ports now runs at most every 15 s; in between only previously-answered

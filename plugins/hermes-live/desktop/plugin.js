@@ -2654,6 +2654,10 @@ var VoiceController = class {
       try {
         data = await this.ctx.rest("/voice_model", { method: "POST", body });
       } catch {
+        data = null;
+      }
+      const pinned = (data?.current?.origin || "").replace(/\/+$/, "");
+      if (!data || origin && pinned !== origin) {
         const response = await fetch(VOICE_MODEL_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
