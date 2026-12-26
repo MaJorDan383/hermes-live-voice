@@ -152,12 +152,23 @@ def install_sava_turn_hook() -> None:
         print("turn detection: keeping Smart Turn v3.2 (VOICE_TURN_DETECTION != sava)", flush=True)
         return
     try:
+        import numpy as np
         import speech_to_speech.VAD.smart_turn as _st
         from sava_turn import SavaTurnAnalyzer
+        # Probe one prediction to surface a broken SAVA load before we patch
+        # anything. A missing inworld-sava or an unreachable checkpoint must
+        # leave Smart Turn in place, not a half-swapped probe.
+        probe = SavaTurnAnalyzer(warmup=True)
+        probe_result = probe.predict(np.zeros(16000, dtype=np.float32))
         _st.SmartTurnAnalyzer = SavaTurnAnalyzer
-        print("turn detection: Inworld SAVA replaces Smart Turn v3.2", flush=True)
+        print(
+            f"turn detection: Inworld SAVA replaces Smart Turn v3.2 "
+            f"(probe complete={probe_result.complete} p={probe_result.probability:.3f} "
+            f"{probe_result.inference_ms:.0f}ms)",
+            flush=True,
+        )
     except Exception as exc:  # noqa: BLE001
-        print(f"turn detection: SAVA hook unavailable ({exc}); keeping Smart Turn", flush=True)
+        print(f"turn detection: SAVA unavailable ({exc}); keeping Smart Turn", flush=True)
 
 
 def install_preload_hook() -> None:
