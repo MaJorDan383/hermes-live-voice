@@ -252,6 +252,29 @@ def _llm_argv() -> list[str]:
             "--model_name", LLM_MODEL]
 
 
+def voice_vad_settings() -> dict[str, int]:
+    """Reduce short-onset loss while retaining a short-fragment noise floor."""
+    return {
+        "min_speech_ms": int(os.environ.get("VOICE_MIN_SPEECH_MS", "256")),
+        "short_segment_merge_ms": int(os.environ.get("VOICE_SHORT_SEGMENT_MERGE_MS", "300")),
+    }
+
+
+def install_voice_capture_policy() -> None:
+    """Keep more pre-onset mic audio and require stronger barge-in verification."""
+    from speech_to_speech.VAD import vad_handler
+    from voice_capture_policy import install_voice_capture_policy
+    install_voice_capture_policy(vad_handler)
+    print("voice capture policy: prefix=700ms min_speech=256ms merge=300ms; final gate=0.32", flush=True)
+
+
+def speaker_gate_policy(live_score: float, threshold: float, final_score: float | None = None) -> str:
+    """Pure policy helper for testing provisional and final barge-in decisions."""
+    from voice_capture_policy import speaker_gate_policy as decide
+    return decide(live_score, threshold, final_score)
+
+
+
 def build_argv(extra: list[str]) -> list[str]:
     argv = [
         "speech-to-speech", "serve",
@@ -266,6 +289,9 @@ def build_argv(extra: list[str]) -> list[str]:
         "--host", "127.0.0.1", "--port", str(PORT),
         "--enable_live_transcription",
     ]
+    for key, value in voice_vad_settings().items():
+        argv.extend((f"--{key}", str(value)))
+
     return argv + list(extra)
 
 
@@ -297,6 +323,7 @@ def start_stack_watchdog() -> None:
 def main() -> None:
     install_stt_patch()
     install_sava_turn_hook()
+    install_voice_capture_policy()
     install_preload_hook()
     start_stack_watchdog()
     emotion_tts_proxy.start_proxy(port=PROXY_PORT, zonos_url=ZONOS_URL,
