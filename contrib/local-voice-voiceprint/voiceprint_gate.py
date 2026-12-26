@@ -214,8 +214,8 @@ def _hermes_home() -> Path:
 
 def _audio_cpp_paths():
     """(server_exe, model_spec_override_dir) for the auto-start."""
-    home = Path.home() / ".unsloth"
-    exe = home / "audio.cpp" / "audiocpp_server.exe"
+    exe = Path(os.environ.get("HERMES_AUDIOCPP_EXE")
+               or Path(os.environ.get("USERPROFILE") or Path.home()) / ".unsloth" / "audio.cpp" / "audiocpp_server.exe")
     override = _hermes_home() / "cache" / "scratch" / "redimnet-spec"
     return exe, override
 
