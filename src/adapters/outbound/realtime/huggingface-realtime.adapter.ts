@@ -48,6 +48,8 @@ const LOCAL_MAX_QUEUED_RESPONSES = 32;
 const LOCAL_MAX_HANDLED_TOOL_CALLS = 4_096;
 const LOCAL_MAX_BUFFERED_ASSISTANT_TEXT_EVENTS = 256;
 const LOCAL_MAX_BUFFERED_ASSISTANT_TEXT_CHARS = 20_000;
+// Reassure the user while the main model is still thinking; one line at a time.
+const LOCAL_ENGAGEMENT_NAG_INTERVAL_MS = 8_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 4_000;
 export const DEFAULT_LOCAL_RESPONSE_TIMEOUT_MS = 120_000;
@@ -201,6 +203,8 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
   private inputSpeechActive = false;
   private pendingCompletedVoiceTranscript?: string;
   private referencedTaskId?: string;
+  private engagementTimer?: ReturnType<typeof setTimeout>;
+  private awaitingMainModelAnswer = false;
   private audioBuffered = false;
   private activeResponseId?: string;
   private pendingResponseKind?: "conversation" | "task_notification";
@@ -282,6 +286,8 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
 
   async cancelResponse(_reason?: string, _truncate?: RealtimeResponseTruncation): Promise<boolean> {
     if (!this.responsePending && !this.responseActive) return false;
+    this.clearEngagementTimer();
+    this.awaitingMainModelAnswer = false;
     this.sendJson({ type: "response.cancel" });
     return true;
   }
@@ -294,6 +300,10 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
     const routedAction = this.syntheticToolCalls.get(call.id);
     if (routedAction) {
       this.syntheticToolCalls.delete(call.id);
+      // The main model answered (or is about to speak it), so no further
+      // engagement nags are needed while the result plays.
+      this.clearEngagementTimer();
+      this.awaitingMainModelAnswer = false;
       if (spokenReceipt) {
         this.schedule({
           kind: "conversation",
@@ -658,12 +668,14 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
 
   private reset(): void {
     this.clearResponseTimeout();
+    this.clearEngagementTimer();
     this.responsePending = false;
     this.responseActive = false;
     this.implicitResponsePending = false;
     this.inputSpeechActive = false;
     this.pendingCompletedVoiceTranscript = undefined;
     this.referencedTaskId = undefined;
+    this.awaitingMainModelAnswer = false;
     this.audioBuffered = false;
     this.activeResponseId = undefined;
     this.pendingResponseKind = undefined;
@@ -689,6 +701,33 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
     if (!this.responseTimeout) return;
     clearTimeout(this.responseTimeout);
     this.responseTimeout = undefined;
+  }
+
+  private armEngagementTimer(): void {
+    this.clearEngagementTimer();
+    this.engagementTimer = setTimeout(() => {
+      this.engagementTimer = undefined;
+      if (this.closing || !this.awaitingMainModelAnswer) return;
+      // One nag at a time: if something is already queued or playing, re-arm and
+      // wait instead of stacking another line on top.
+      if (this.queue.length > 0 || this.responsePending || this.responseActive) {
+        this.armEngagementTimer();
+        return;
+      }
+      this.schedule({
+        kind: "conversation",
+        response: buildLocalExactSpeechResponse("Still working on it — just a moment."),
+      });
+      this.armEngagementTimer();
+    }, LOCAL_ENGAGEMENT_NAG_INTERVAL_MS);
+    this.engagementTimer?.unref?.();
+  }
+
+  private clearEngagementTimer(): void {
+    if (this.engagementTimer) {
+      clearTimeout(this.engagementTimer);
+      this.engagementTimer = undefined;
+    }
   }
 
   private canRouteAction(action: LocalRoutedAction): boolean {
@@ -741,6 +780,16 @@ class HuggingFaceRealtimeSession implements LiveModelSession {
       type: "tool_call",
       call: { id, name: action.name, args: action.args },
     });
+    if (action.name === "continue_hermes_conversation") {
+      // The main model is answering in the chat; reassure the user while we wait,
+      // one line at a time, and stop the moment the answer starts playing.
+      this.awaitingMainModelAnswer = true;
+      this.schedule({
+        kind: "conversation",
+        response: buildLocalExactSpeechResponse("Let me check on that for you."),
+      });
+      this.armEngagementTimer();
+    }
   }
 
   private bufferAssistantText(event: Extract<LiveModelEvent, { type: "text" }>): boolean {
