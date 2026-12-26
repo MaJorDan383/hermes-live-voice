@@ -212,12 +212,53 @@ def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME") or Path.home() / "AppData" / "Local" / "hermes")
 
 
+def _user_root() -> Path:
+    """The real Windows profile (sandboxed runtimes may remap HOME)."""
+    return Path(os.environ.get("USERPROFILE") or Path.home())
+
+
 def _audio_cpp_paths():
-    """(server_exe, model_spec_override_dir) for the auto-start."""
+    """(server_exe, model_spec_override_dir) for the auto-start.
+
+    Server = Unsloth Studio's own audiocpp_server.exe (~/.unsloth/audio.cpp).
+    """
     exe = Path(os.environ.get("HERMES_AUDIOCPP_EXE")
-               or Path(os.environ.get("USERPROFILE") or Path.home()) / ".unsloth" / "audio.cpp" / "audiocpp_server.exe")
+               or _user_root() / ".unsloth" / "audio.cpp" / "audiocpp_server.exe")
     override = _hermes_home() / "cache" / "scratch" / "redimnet-spec"
     return exe, override
+
+
+def _find_redimnet_gguf() -> Path | None:
+    """The ReDimNet2+ repack audio.cpp can load, preferring a file that Unsloth
+    Studio manages (its WebUI install locations) over the bridge's own copy."""
+    candidates = []
+    env = os.environ.get("HERMES_REDIMNET_MODEL")
+    if env:
+        candidates.append(Path(env))
+    root = _user_root()
+    candidates += [
+        # Studio WebUI install roots (models_root / hf snapshot farm)
+        root / ".unsloth" / "audio.cpp" / "models" / "ReDimNet2-Plus-LMFT-GGUF" / "redimnet2-plus-lmft-f32.gguf",
+        root / ".cache" / "huggingface" / "hub" / "models--audio-cpp--audio.cpp-gguf" / "snapshots",
+        root / ".unsloth" / "studio" / "cache" / "audiocpp-home" / "audio.cpp" / "models" / "ReDimNet2-Plus-LMFT-GGUF" / "redimnet2-plus-lmft-f32.gguf",
+    ]
+    # snapshot-farm wildcard: newest snapshot containing the package folder
+    for cand in list(candidates):
+        if cand.name == "snapshots" and cand.is_dir():
+            snaps = sorted(cand.glob("*/ReDimNet2-Plus-LMFT-GGUF/redimnet2-plus-lmft-f32.gguf"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+            if snaps:
+                return snaps[0]
+            candidates.remove(cand)
+    # bridge-managed fallback copy (the repack fetched from audio-cpp/audio.cpp-gguf)
+    candidates.append(_hermes_home() / "hermes-live" / "local-voice" / "bridge" / REDIMNET_MODEL_REL)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
 
 
 def _ensure_spec_override(override_dir: Path) -> bool:
@@ -227,7 +268,7 @@ def _ensure_spec_override(override_dir: Path) -> bool:
     spec_path = override_dir / "redimnet.json"
     if spec_path.is_file():
         return True
-    builtin = Path.home() / ".unsloth" / "audio.cpp" / "model_specs" / "redimnet.json"
+    builtin = _user_root() / ".unsloth" / "audio.cpp" / "model_specs" / "redimnet.json"
     try:
         spec = json.loads(builtin.read_text(encoding="utf-8"))
     except Exception:
@@ -259,8 +300,8 @@ def _get_server() -> str | None:
         if _SERVER["proc"] is not None and _SERVER["proc"].poll() is None:
             return _SERVER["url"]
         exe, override = _audio_cpp_paths()
-        model = _hermes_home() / "hermes-live" / "local-voice" / "bridge" / REDIMNET_MODEL_REL
-        if not exe.is_file() or not model.is_file():
+        model = _find_redimnet_gguf()
+        if not exe.is_file() or not model:
             return None
         if not _ensure_spec_override(override):
             return None
