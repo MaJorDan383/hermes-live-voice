@@ -1,0 +1,90 @@
+--- a/dist/adapters/outbound/realtime/huggingface-realtime.adapter.js
++++ b/dist/adapters/outbound/realtime/huggingface-realtime.adapter.js
+@@ -161,6 +161,7 @@
+     inputSpeechActive = false;
+     pendingCompletedVoiceTranscript;
+     referencedTaskId;
++    engagementTimer;
+     audioBuffered = false;
+     activeResponseId;
+     pendingResponseKind;
+@@ -260,6 +261,7 @@
+         const reply = this.reply;
+         if (!reply || reply.callId !== call.id || reply.silent || this.closing)
+             return;
++        this.clearEngagementTimer();
+         reply.received = true;
+         this.addSentences(reply, reply.text.push(text));
+         this.flush();
+@@ -267,6 +269,9 @@
+     async sendToolResponse(call, response) {
+         if (!call.id)
+             throw new Error(`Hugging Face function call ${call.name} did not include a call_id.`);
++        // The main model answered (or is about to speak it), so no further
++        // engagement nags are needed while the result plays.
++        this.clearEngagementTimer();
+         const spokenReceipt = localSpokenToolReceipt(response);
+         const returnedTaskId = localReturnedTaskId(response);
+         if (returnedTaskId)
+@@ -575,6 +580,12 @@
+         if (this.closing || this.busy())
+             return;
+         const reply = this.reply;
++        if (this.queue.length > 0) {
++            const request = this.queue.shift();
++            if (request)
++                this.sendRequest(request);
++            return;
++        }
+         if (reply?.sentences.length) {
+             reply.reading = reply.sentences.splice(0).join("\n");
+             this.sendRequest({
+@@ -655,6 +666,7 @@
+     }
+     /** Drops the answer, and tells Hermes to stop writing it. */
+     abandonReply() {
++        this.clearEngagementTimer();
+         const reply = this.reply;
+         if (!reply)
+             return;
+@@ -743,6 +755,7 @@
+     reset() {
+         this.clearResponseTimeout();
+         this.clearTranscriptTimeout();
++        this.clearEngagementTimer();
+         this.responsePending = false;
+         this.responseActive = false;
+         this.implicitResponsePending = false;
+@@ -864,6 +877,23 @@
+         else
+             this.say("Open a Hermes chat to talk. Without one, I can only start and check tasks.");
+     }
++    armEngagementTimer() {
++        this.clearEngagementTimer();
++        this.engagementTimer = setTimeout(() => {
++            this.engagementTimer = undefined;
++            if (this.closing || this.reply?.received)
++                return;
++            this.say("Still working on it — just a moment.");
++            this.armEngagementTimer();
++        }, 8000);
++        this.engagementTimer?.unref?.();
++    }
++    clearEngagementTimer() {
++        if (this.engagementTimer) {
++            clearTimeout(this.engagementTimer);
++            this.engagementTimer = undefined;
++        }
++    }
+     /** What the user said needs no answer. Everything that waited can go on. */
+     dismissSpeech() {
+         this.implicitResponsePending = false;
+@@ -880,6 +910,8 @@
+         const id = `call_local_${randomUUID().replaceAll("-", "")}`;
+         if (action.name === "continue_hermes_conversation") {
+             this.abandonReply();
++            this.say("Let me check on that for you.");
++            this.armEngagementTimer();
+             this.reply = {
+                 callId: id,
+                 text: new SpokenText(),
