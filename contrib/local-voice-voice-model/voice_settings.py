@@ -309,6 +309,22 @@ def _effective_info(cur: dict) -> dict:
     return {"mode": "voice-model", "model": cur["model"]}
 
 
+def _is_main_model(model_id: str, main_model: str | None) -> bool:
+    """True when a picker option IS the local model currently serving the main chat.
+
+    Such an entry is not a voice-model choice (the voice LLM already rides that
+    model's parallel slot), so it must not appear in the picker list.
+    """
+    if not main_model:
+        return False
+    try:
+        import main_slot
+
+        return bool(main_slot._same_model(model_id, main_model))
+    except Exception:
+        return str(model_id or "").strip().lower() == str(main_model).strip().lower()
+
+
 def options_info() -> dict:
     """Current selection + selectable models mirroring the Unsloth plugin's catalogue.
 
@@ -342,6 +358,10 @@ def options_info() -> dict:
                     cur = {**cur, "engine": "openai-compat", "origin": server["origin"]}
         except Exception:
             pass
+        # The model serving the main chat locally is not a voice-model choice:
+        # the voice LLM already rides its parallel slot, so drop it from the list.
+        main_model = _effective_info(cur).get("model") if _effective_info(cur).get("mode") == "main-slot" else None
+        catalog = [o for o in catalog if not _is_main_model(o["id"], main_model)]
         if cur["model"] not in [o["id"] for o in catalog]:
             catalog.insert(0, {"id": cur["model"], "label": cur["model"].split("/")[-1], "raw": cur["model"], "resident": False})
         return {"current": cur, "options": catalog, "state_file": str(STATE_FILE),
@@ -402,6 +422,11 @@ def options_info() -> dict:
                 cur = {**cur, "engine": "openai-compat", "origin": server["origin"]}
     except Exception:
         pass
+    # Same rule as the catalogue branch: the local model serving the main chat
+    # is not a voice-model choice (voice rides its parallel slot).
+    effective = _effective_info(cur)
+    main_model = effective.get("model") if effective.get("mode") == "main-slot" else None
+    options = [o for o in options if not _is_main_model(o["id"], main_model)]
     return {"current": cur, "options": options, "state_file": str(STATE_FILE),
             "source": "computed", "effective": _effective_info(cur)}
 

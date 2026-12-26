@@ -20,6 +20,13 @@
   POST when the chosen option carries one; `plugin_api.py` validates and forwards it (http(s)
   URL, ≤300 chars). If the proxy answers without the pinned origin (an older mounted proxy
   drops the field), the renderer re-POSTs straight to the bridge.
+- **The local model serving the main chat is excluded from the voice picker.** When
+  main-slot routing is active (`effective.mode == "main-slot"`), `options_info()` now drops
+  any option that IS the main model (matched with `main_slot._same_model`, so org prefix /
+  quant / path decorations are tolerated) in both the Unsloth-catalogue and the computed
+  branch. The voice LLM already rides that model's parallel slot, so it is not a choice;
+  the picker shows a single `Local (main)` row instead. No filter when the main model is
+  cloud-hosted.
   *Discovery cache fix* (`voice_settings.py`): the active-origin cache refreshed its timestamp on
   every call, so with no server active nothing was re-probed while requests kept arriving. A full
   probe of all known ports now runs at most every 15 s; in between only previously-answered
