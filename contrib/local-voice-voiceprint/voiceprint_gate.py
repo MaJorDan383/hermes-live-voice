@@ -213,8 +213,22 @@ def _hermes_home() -> Path:
 
 
 def _user_root() -> Path:
-    """The real Windows profile (sandboxed runtimes may remap HOME)."""
-    return Path(os.environ.get("USERPROFILE") or Path.home())
+    """The real Windows profile (sandboxed runtimes may remap HOME/USERPROFILE
+    to a sandbox dir that has no ~/.unsloth). Walk up to the drive-root profile
+    that actually contains .unsloth."""
+    for cand in (os.environ.get("USERPROFILE"), os.environ.get("HOME")):
+        if cand and (Path(cand) / ".unsloth" / "audio.cpp" / "audiocpp_server.exe").is_file():
+            return Path(cand)
+    env = os.environ.get("HERMES_AUDIOCPP_EXE")
+    if env:
+        return Path(env).parent.parent  # <root>/.unsloth/audio.cpp/audiocpp_server.exe
+    # last resort: strip the sandbox suffix (…/sandbox/<id> -> …) and check
+    # the two ancestor levels for a profile with .unsloth
+    home = Path.home()
+    for anc in home.parents:
+        if (anc / ".unsloth" / "audio.cpp" / "audiocpp_server.exe").is_file():
+            return anc
+    return Path(os.environ.get("USERPROFILE") or home)
 
 
 def _audio_cpp_paths():
