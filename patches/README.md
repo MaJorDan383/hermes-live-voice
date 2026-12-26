@@ -42,6 +42,8 @@ patch -p3 -i patches/engagement-while-waiting.patch \
 `patches/engagement-while-waiting.patch` is a `git diff --no-index` against the pristine tarball file; it
 reproduces the installed patched file exactly (verified with `patch --dry-run` and a clean apply + byte compare).
 
+The patch now includes the corrected flush ordering plus four safety fixes: no nag stacking, timer cleared on any routed tool call and on answer start/finish, and timer armed only after the ack reply object exists.
+
 ## Notes
 
 - The fork repo is source-based (v1.4.1 lineage); this change targets the published v2.0.0 dist. The patch is

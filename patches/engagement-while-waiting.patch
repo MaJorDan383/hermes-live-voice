@@ -16,7 +16,7 @@
          reply.received = true;
          this.addSentences(reply, reply.text.push(text));
          this.flush();
-@@ -267,6 +269,9 @@
+@@ -267,12 +269,19 @@
      async sendToolResponse(call, response) {
          if (!call.id)
              throw new Error(`Hugging Face function call ${call.name} did not include a call_id.`);
@@ -26,10 +26,32 @@
          const spokenReceipt = localSpokenToolReceipt(response);
          const returnedTaskId = localReturnedTaskId(response);
          if (returnedTaskId)
-@@ -575,6 +580,12 @@
+             this.referencedTaskId = returnedTaskId;
+         const routedAction = this.syntheticToolCalls.get(call.id);
+         if (routedAction) {
++            // A routed tool call that isn't a pending wait means the answer is being
++            // spoken now or the task is closing out; drop any stale engagement nag.
++            if (routedAction.name !== "continue_hermes_conversation")
++                this.clearEngagementTimer();
+             this.syntheticToolCalls.delete(call.id);
+             if (spokenReceipt) {
+                 this.say(spokenReceipt);
+@@ -575,6 +584,24 @@
          if (this.closing || this.busy())
              return;
          const reply = this.reply;
++        // While the main-model wait is still open, engagement lines go first so the
++        // answer cannot jump ahead of them. Once the answer has arrived it goes first,
++        // so it never waits behind stale queue entries.
++        if (reply?.sentences.length && reply.received) {
++            reply.reading = reply.sentences.splice(0).join("\n");
++            this.sendRequest({
++                kind: "conversation",
++                response: buildLocalExactSpeechResponse(reply.reading, "conversation_answer"),
++                reply,
++            });
++            return;
++        }
 +        if (this.queue.length > 0) {
 +            const request = this.queue.shift();
 +            if (request)
@@ -39,7 +61,36 @@
          if (reply?.sentences.length) {
              reply.reading = reply.sentences.splice(0).join("\n");
              this.sendRequest({
-@@ -655,6 +666,7 @@
+@@ -592,6 +619,10 @@
+             this.sendRequest(request);
+     }
+     addSentences(reply, sentences) {
++        // Text arriving for the pending answer means engagement is over; stop nags.
++        // (Engagement lines are not replies, so they don't trigger this.)
++        if (this.reply === reply && !reply.finished && !reply.isEngagement)
++            this.clearEngagementTimer();
+         for (const sentence of sentences) {
+             if (reply.acceptedChars > LOCAL_MAX_SPOKEN_ANSWER_CHARS)
+                 return;
+@@ -623,6 +654,9 @@
+         else {
+             reply.sentences.push("Hermes couldn't finish that answer.");
+         }
++        // The answer is complete, so no further engagement nags are due.
++        if (!this.reading)
++            this.clearEngagementTimer();
+         if (reply.sentences.length === 0 && this.reading !== reply) {
+             this.reply = undefined;
+             if (reply.responseId) {
+@@ -641,6 +675,7 @@
+         const reply = this.reply;
+         if (!reply)
+             return;
++        this.clearEngagementTimer();
+         reply.silent = true;
+         reply.sentences.length = 0;
+         if (this.reading === reply)
+@@ -655,6 +690,7 @@
      }
      /** Drops the answer, and tells Hermes to stop writing it. */
      abandonReply() {
@@ -47,7 +98,7 @@
          const reply = this.reply;
          if (!reply)
              return;
-@@ -743,6 +755,7 @@
+@@ -743,6 +779,7 @@
      reset() {
          this.clearResponseTimeout();
          this.clearTranscriptTimeout();
@@ -55,7 +106,7 @@
          this.responsePending = false;
          this.responseActive = false;
          this.implicitResponsePending = false;
-@@ -864,6 +877,23 @@
+@@ -864,6 +901,29 @@
          else
              this.say("Open a Hermes chat to talk. Without one, I can only start and check tasks.");
      }
@@ -65,6 +116,12 @@
 +            this.engagementTimer = undefined;
 +            if (this.closing || this.reply?.received)
 +                return;
++            // One line at a time: if the previous nag is still queued or playing,
++            // re-arm and wait instead of stacking another nag on top of it.
++            if (this.queue.length > 0 || this.responsePending) {
++                this.armEngagementTimer();
++                return;
++            }
 +            this.say("Still working on it — just a moment.");
 +            this.armEngagementTimer();
 +        }, 8000);
@@ -79,12 +136,16 @@
      /** What the user said needs no answer. Everything that waited can go on. */
      dismissSpeech() {
          this.implicitResponsePending = false;
-@@ -880,6 +910,8 @@
-         const id = `call_local_${randomUUID().replaceAll("-", "")}`;
-         if (action.name === "continue_hermes_conversation") {
-             this.abandonReply();
+@@ -889,7 +949,12 @@
+                 sentences: [],
+                 acceptedChars: 0,
+                 reading: "",
++                isEngagement: false,
+             };
++            // Arm after the reply exists: the ack is queued first, and the nag timer
++            // must not fire while the ack is still queued or playing.
 +            this.say("Let me check on that for you.");
 +            this.armEngagementTimer();
-             this.reply = {
-                 callId: id,
-                 text: new SpokenText(),
+         }
+         if (typeof action.args.message === "string"
+             && (action.name === "continue_hermes_conversation"
