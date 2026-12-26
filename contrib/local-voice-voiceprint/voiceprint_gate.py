@@ -33,9 +33,16 @@ _GATE: "SpeakerGate | None" = None
 _GATE_LOCK = threading.Lock()
 
 
-def embed_audio(audio, sample_rate: int = 16000, model_dir: str | None = None):
-    """Return an L2-normalised ECAPA-TDNN embedding for mono float32 audio."""
+def embed_audio(audio, sample_rate: int = 16000, model_dir: str | None = None, encoder: str | None = None):
+    """Return an L2-normalised speaker embedding for mono float32 audio.
+
+    ``encoder`` picks the embedding model: "ecapa" (speechBrain, default) or
+    "redimnet" (ReDimNet2+ via the local audio.cpp spk server).
+    """
     import numpy as np
+
+    if (encoder or "ecapa").strip().lower() == "redimnet":
+        return redimnet_embed(audio, sample_rate=sample_rate)
 
     model = _load_model(model_dir)
     audio = np.asarray(audio, dtype="float32")
@@ -91,12 +98,21 @@ class SpeakerGate:
         )
         self.model_dir = data.get("model_dir") or str(DEFAULT_MODEL_DIR)
         self.model_source = data.get("model") or MODEL_SOURCE
+        # Which embedding model produced the stored print. A print enrolled
+        # before encoders existed is ECAPA; embeddings never cross encoders.
+        self.encoder = encoder_for(data)
 
     def score(self, audio, sample_rate: int = 16000) -> float:
         import numpy as np
 
-        emb = embed_audio(audio, sample_rate=sample_rate, model_dir=self.model_dir)
+        emb = embed_audio(audio, sample_rate=sample_rate, model_dir=self.model_dir, encoder=self.encoder)
         enrolled = np.asarray(self.embedding, dtype="float32")
+        if emb.shape != enrolled.shape:
+            raise RuntimeError(
+                f"voiceprint encoder mismatch: print has {enrolled.shape[0]} dims "
+                f"but the '{self.encoder}' encoder returns {emb.shape[0]}; re-enroll "
+                f"(python enroll_voiceprint.py ...) or restore the matching encoder"
+            )
         denom = float(np.linalg.norm(emb) * np.linalg.norm(enrolled))
         return float(emb @ enrolled / denom) if denom > 0 else -1.0
 
@@ -144,6 +160,213 @@ def get_gate() -> SpeakerGate | None:
                 log.warning("speaker gate unavailable: %s", exc)
                 return None
         return _GATE
+
+
+"""
+ReDimNet2+ speaker-embedding backend (audio.cpp server, task=spk).
+
+Added 2026-12-25: the user's Soothsayer-CK/redimnet2-plus voiceprint request.
+ReDimNet2+ is a 192-d speaker-embedding model served by audio.cpp (the runtime
+shipping with Unsloth Studio). This module keeps speechBrain ECAPA-TDNN as the
+default encoder and adds an opt-in ``redimnet`` backend that talks to a local
+``audiocpp_server`` (family redimnet, task spk) over HTTP.
+
+Embeddings from different encoders are NOT comparable: switching encoder
+requires re-enrollment (``python enroll_voiceprint.py --encoder redimnet ...``).
+The enrollment file records which encoder produced it, and the gate refuses to
+score with a mismatched encoder.
+
+Selection precedence for the encoder:
+  1. voiceprint.json "encoder" field (what the print was enrolled with)
+  2. HERMES_VOICEPRINT_ENCODER env var
+  3. "ecapa" (speechBrain) default
+
+audio.cpp server lifecycle (redimnet only):
+  - env HERMES_REDIMNET_URL overrides the endpoint (default
+    http://127.0.0.1:18210)
+  - otherwise the server is auto-started on demand from
+    UNSLOTH audio.cpp + bridge/models/voiceprint/redimnet2-plus gguf,
+    hidden window, killed when this process exits (atexit).
+"""
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_REDIMNET_PORT = 18210
+REDIMNET_MODEL_REL = Path("models") / "voiceprint" / "redimnet2-plus" / "redimnet2-plus-lmft-f32.gguf"
+_SPEC_OVERRIDE = None  # resolved lazily
+
+_SERVER_LOCK = threading.Lock()
+_SERVER = {"proc": None, "url": "", "port": 0}
+
+
+def _hermes_home() -> Path:
+    return Path(os.environ.get("HERMES_HOME") or Path.home() / "AppData" / "Local" / "hermes")
+
+
+def _audio_cpp_paths():
+    """(server_exe, model_spec_override_dir) for the auto-start."""
+    home = Path.home() / ".unsloth"
+    exe = home / "audio.cpp" / "audiocpp_server.exe"
+    override = _hermes_home() / "cache" / "scratch" / "redimnet-spec"
+    return exe, override
+
+
+def _ensure_spec_override(override_dir: Path) -> bool:
+    """audio.cpp 0.9.9 needs a model-spec whose sources carry no sidecar config
+    for the embedded-config repack; write the override spec once."""
+    override_dir.mkdir(parents=True, exist_ok=True)
+    spec_path = override_dir / "redimnet.json"
+    if spec_path.is_file():
+        return True
+    builtin = Path.home() / ".unsloth" / "audio.cpp" / "model_specs" / "redimnet.json"
+    try:
+        spec = json.loads(builtin.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    for src in spec.get("sources", []):
+        if src.get("format") == "gguf":
+            src["files"] = {}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    return True
+
+
+def _stop_server():
+    with _SERVER_LOCK:
+        proc = _SERVER["proc"]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        _SERVER.update(proc=None, url="", port=0)
+
+
+def _get_server() -> str | None:
+    """Running audio.cpp base URL for the redimnet spk task, or None."""
+    url = (os.environ.get("HERMES_REDIMNET_URL") or "").strip().rstrip("/")
+    if url:
+        return url
+    with _SERVER_LOCK:
+        if _SERVER["proc"] is not None and _SERVER["proc"].poll() is None:
+            return _SERVER["url"]
+        exe, override = _audio_cpp_paths()
+        model = _hermes_home() / "hermes-live" / "local-voice" / "bridge" / REDIMNET_MODEL_REL
+        if not exe.is_file() or not model.is_file():
+            return None
+        if not _ensure_spec_override(override):
+            return None
+        port = DEFAULT_REDIMNET_PORT
+        # free-port retry loop
+        for attempt in range(3):
+            port = DEFAULT_REDIMNET_PORT + attempt
+            cmd = [
+                str(exe),
+                "--model-spec-override", str(override),
+                "--model", str(model),
+                "--family", "redimnet", "--task", "spk",
+                "--host", "127.0.0.1", "--port", str(port),
+                "--backend", "cuda", "--idle-unload-ms", "120000",
+                "--max-loaded-models", "1",
+            ]
+            creationflags = 0
+            startupinfo = None
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=creationflags, startupinfo=startupinfo,
+                )
+            except Exception:
+                return None
+            url = f"http://127.0.0.1:{port}"
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    break  # died at startup (e.g. port busy) -> next port
+                try:
+                    with urllib.request.urlopen(url + "/health", timeout=2) as resp:
+                        if resp.status == 200:
+                            _SERVER.update(proc=proc, url=url, port=port)
+                            import atexit
+                            atexit.register(_stop_server)
+                            return url
+                except Exception:
+                    time.sleep(0.5)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return None
+
+
+def redimnet_embed(audio, sample_rate: int = 16000):
+    """192-d L2-normalised ReDimNet2+ embedding for mono float32 audio."""
+    import io
+    import wave
+
+    import numpy as np
+
+    base = _get_server()
+    if not base:
+        raise RuntimeError("redimnet encoder: audio.cpp server unavailable")
+    audio = np.asarray(audio, dtype="float32")
+    if audio.ndim > 1:
+        audio = audio[:, 0]
+    if sample_rate != 16000:
+        try:
+            import librosa
+            audio = librosa.resample(audio, orig_sr=sample_rate, target_sr=16000).astype("float32")
+        except Exception:
+            import torch, torchaudio
+            audio = torchaudio.functional.resample(
+                torch.from_numpy(audio), orig_freq=sample_rate, new_freq=16000
+            ).numpy().astype("float32")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    body = json.dumps({
+        "model": "redimnet", "task": "spk",
+        "audio_base64": f"data:audio/wav;base64,{b64}", "stream": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        base + "/v1/tasks/run", data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    arts = [a for a in (data.get("artifacts") or []) if a.get("kind") == "speaker_embedding"]
+    if not arts:
+        raise RuntimeError("redimnet encoder: no speaker_embedding artifact")
+    raw = base64.b64decode(arts[0]["payload"])
+    n = len(raw) // 4
+    vec = np.frombuffer(raw[: n * 4], dtype="<f4").astype("float32")
+    norm = float(np.linalg.norm(vec))
+    return (vec / norm) if norm > 0 else vec
+
+
+def encoder_for(data: dict | None) -> str:
+    """Encoder recorded in the enrollment (with env fallback for new prints)."""
+    enc = ""
+    if isinstance(data, dict):
+        enc = str(data.get("encoder") or "").strip().lower()
+    if not enc:
+        enc = (os.environ.get("HERMES_VOICEPRINT_ENCODER") or "").strip().lower()
+    return enc or "ecapa"
 
 
 if __name__ == "__main__":

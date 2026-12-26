@@ -4,6 +4,18 @@
 
 ### MaJorDan383 fork additions
 
+- **ReDimNet2+ as an alternative voiceprint encoder (2026-12-25).** The speaker gate
+  (`bridge/voiceprint_gate.py`) now supports two encoders: speechBrain ECAPA-TDNN (default,
+  unchanged) and ReDimNet2+ (192-d speaker embeddings via Unsloth Studio's audio.cpp runtime,
+  `spk` task). The encoder is recorded in `voiceprint.json` (`encoder` field); enroll with
+  `python enroll_voiceprint.py --encoder redimnet --record 15`. The audio.cpp server
+  (`audiocpp_server --family redimnet --task spk`, port 18210, override with
+  `HERMES_REDIMNET_URL`) auto-starts on demand from the repack downloaded to
+  `bridge/models/voiceprint/redimnet2-plus/` and exits with the pipeline. NOTE: the
+  Soothsayer-CK/redimnet2-plus GGUF from Studio's plain HF download is the RAW lab260 export
+  and fails to load (`missing tensor: pre.weight`) — audio.cpp needs its own repack from
+  `audio-cpp/audio.cpp-gguf`. Embeddings are not comparable across encoders: the gate refuses
+  a dim mismatch and prints require re-enrollment after switching.
 - **Bug-fix pass: sources, discovery cache, lease hand-off, Windows tests (2026-12-25).**
   *Desktop plugin sources now match the shipped bundle.* The picker, the direct-bridge
   fall-through and the `session.start` without `features` existed only in the built

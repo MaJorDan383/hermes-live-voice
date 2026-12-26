@@ -36,6 +36,8 @@ from voiceprint_gate import (  # noqa: E402
 )
 
 TARGET_SR = 16000
+#: dim = 192 for both supported encoders today; recorded for future ones.
+ENCODER_DIMS = {"ecapa": 192, "redimnet": 192}
 
 
 def _load_mono(path: Path) -> np.ndarray:
@@ -49,7 +51,7 @@ def _load_mono(path: Path) -> np.ndarray:
     return data
 
 
-def _windowed_embeddings(audio: np.ndarray, window_s: float = 2.0, hop_s: float = 1.0):
+def _windowed_embeddings(audio: np.ndarray, window_s: float = 2.0, hop_s: float = 1.0, encoder: str = "ecapa"):
     """Return normalised embeddings for voiced 1.5-2.5 s windows."""
     win = int(window_s * TARGET_SR)
     hop = int(hop_s * TARGET_SR)
@@ -65,19 +67,19 @@ def _windowed_embeddings(audio: np.ndarray, window_s: float = 2.0, hop_s: float 
         rms = float(np.sqrt(np.mean(np.square(chunk)))) if len(chunk) else 0.0
         if rms < 0.004:
             continue
-        embs.append(embed_audio(chunk, TARGET_SR))
+        embs.append(embed_audio(chunk, TARGET_SR, encoder=encoder))
     if not embs:
         raise SystemExit("No voiced audio found in the sample; record closer to the microphone.")
     return embs
 
 
-def enroll(wav_paths: list[Path], threshold: float, out: Path, model_dir: str | None):
+def enroll(wav_paths: list[Path], threshold: float, out: Path, model_dir: str | None, encoder: str = "ecapa"):
     all_embs = []
     total_s = 0.0
     for wav in wav_paths:
         audio = _load_mono(wav)
         total_s += len(audio) / TARGET_SR
-        all_embs.extend(_windowed_embeddings(audio))
+        all_embs.extend(_windowed_embeddings(audio, encoder=encoder))
         print(f"  {wav.name}: {len(audio) / TARGET_SR:.1f}s")
     mat = np.stack(all_embs).astype("float32")
     centroid = mat.mean(axis=0)
@@ -85,8 +87,9 @@ def enroll(wav_paths: list[Path], threshold: float, out: Path, model_dir: str | 
     sims = mat @ centroid
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "version": 1,
-        "model": MODEL_SOURCE,
+        "version": 2,
+        "model": MODEL_SOURCE if encoder == "ecapa" else f"redimnet2-plus (audio.cpp spk)",
+        "encoder": encoder,
         "model_dir": model_dir or str(DEFAULT_MODEL_DIR),
         "embedding": [round(float(v), 6) for v in centroid],
         "threshold": float(threshold),
@@ -96,7 +99,7 @@ def enroll(wav_paths: list[Path], threshold: float, out: Path, model_dir: str | 
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     out.write_text(json.dumps(payload), encoding="utf-8")
-    print(f"Enrolled voiceprint: {out}")
+    print(f"Enrolled voiceprint [{encoder}]: {out}")
     print(f"  windows={len(all_embs)}  audio={total_s:.1f}s  mean-self-similarity={sims.mean():.3f}  threshold={threshold}")
 
 
@@ -139,6 +142,8 @@ def main() -> int:
     ap.add_argument("--threshold", type=float, default=None, help=f"cosine threshold (default {DEFAULT_THRESHOLD})")
     ap.add_argument("--out", type=Path, default=DEFAULT_EMBEDDING_PATH)
     ap.add_argument("--model-dir", default=None)
+    ap.add_argument("--encoder", choices=sorted(ENCODER_DIMS), default="ecapa",
+                    help="embedding model for the print (default: ecapa; redimnet = ReDimNet2+ via audio.cpp)")
     ap.add_argument("--status", action="store_true")
     args = ap.parse_args()
 
@@ -162,7 +167,7 @@ def main() -> int:
         except Exception:
             existing = None
     threshold = args.threshold if args.threshold is not None else (existing or DEFAULT_THRESHOLD)
-    enroll(wavs, threshold, args.out, args.model_dir)
+    enroll(wavs, threshold, args.out, args.model_dir, encoder=args.encoder)
     return 0
 
 
