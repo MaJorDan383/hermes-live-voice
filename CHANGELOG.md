@@ -4,6 +4,19 @@
 
 ### MaJorDan383 fork additions
 
+- **Inworld SAVA end-of-turn detection (2026-12-26).** The realtime pipeline's end-of-turn
+  classifier is now Inworld SAVA v1.0.0 (`inworld-sava`) instead of pipecat Smart Turn v3.2.
+  `contrib/sava-turn/sava_turn.py` provides `SavaTurnAnalyzer`, a drop-in for
+  `speech_to_speech.VAD.smart_turn.SmartTurnAnalyzer` (same `predict(audio, sample_rate=...)` →
+  `.complete/.probability/.inference_ms`); `run_serve.py`'s `install_sava_turn_hook()` swaps it in
+  before `cli.main()` so `VADHandler.setup()` constructs SAVA. Silero VAD still does per-frame
+  streaming speech segmentation (barge-in/speculative turns unchanged); SAVA only replaces the
+  completion classifier. Inworld's published eot-bench vs Smart Turn v3.2: median end-of-turn
+  latency 71 ms vs 210 ms, P90 192 ms vs 930 ms, false mid-utterance cut-off 11.5% vs 39.7%.
+  Set `VOICE_TURN_DETECTION=smart-turn` to keep the old Smart Turn v3.2 path. Install with
+  `uv pip install --python <bridge-venv>/Scripts/python.exe inworld-sava`; 51 MB bf16 weights
+  are fetched once from HF Hub (`inworld/sava`) and cached under `~/.cache/huggingface/hub`.
+
 - **ReDimNet2+ as an alternative voiceprint encoder (2026-12-25).** The speaker gate
   (`bridge/voiceprint_gate.py`) now supports two encoders: speechBrain ECAPA-TDNN (default,
   unchanged) and ReDimNet2+ (192-d speaker embeddings via Unsloth Studio's audio.cpp runtime,

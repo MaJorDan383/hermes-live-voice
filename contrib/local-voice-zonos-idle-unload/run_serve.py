@@ -137,6 +137,29 @@ def install_stt_patch() -> None:
     svh.SenseVoiceSTTHandler._generate = _generate
 
 
+def install_sava_turn_hook() -> None:
+    """Swap Inworld SAVA for Smart Turn v3.2 as the end-of-turn classifier.
+
+    When VOICE_TURN_DETECTION=sava (default), patch speech_to_speech's
+    SmartTurnAnalyzer so VADHandler.setup() constructs SavaTurnAnalyzer
+    instead. Silero still does the streaming segmentation; SAVA's turn head
+    answers "is this turn complete?" — lower latency (71 ms median vs 210 ms
+    on AMI) and fewer false mid-utterance cut-offs (11.5% vs 39.7%).
+
+    Set VOICE_TURN_DETECTION=smart-turn to keep the previous behavior.
+    """
+    if os.environ.get("VOICE_TURN_DETECTION", "sava") != "sava":
+        print("turn detection: keeping Smart Turn v3.2 (VOICE_TURN_DETECTION != sava)", flush=True)
+        return
+    try:
+        import speech_to_speech.VAD.smart_turn as _st
+        from sava_turn import SavaTurnAnalyzer
+        _st.SmartTurnAnalyzer = SavaTurnAnalyzer
+        print("turn detection: Inworld SAVA replaces Smart Turn v3.2", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"turn detection: SAVA hook unavailable ({exc}); keeping Smart Turn", flush=True)
+
+
 def install_preload_hook() -> None:
     """Warm the voice LLM as soon as a realtime session configures itself.
 
@@ -262,6 +285,7 @@ def start_stack_watchdog() -> None:
 
 def main() -> None:
     install_stt_patch()
+    install_sava_turn_hook()
     install_preload_hook()
     start_stack_watchdog()
     emotion_tts_proxy.start_proxy(port=PROXY_PORT, zonos_url=ZONOS_URL,
