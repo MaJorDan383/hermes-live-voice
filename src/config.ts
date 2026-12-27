@@ -75,7 +75,11 @@ const EnvSchema = z.object({
     .default(20_000),
   HERMES_LIVE_PROVIDER_READY_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   HERMES_LIVE_TASK_STATE_FILE: TaskStateFileSchema.default(
-    join(homedir(), ".hermes", "hermes-live", "tasks-v1.json"),
+    join(
+      process.env.HERMES_HOME ?? join(homedir(), ".hermes"),
+      "hermes-live",
+      "tasks-v1.json",
+    ),
   ),
   HERMES_LIVE_MAX_CONCURRENT_TASKS: z.coerce.number().int().min(1).max(16).default(3),
   HERMES_LIVE_TRUST_DECLARED_READ_ONLY: z.string().optional(),

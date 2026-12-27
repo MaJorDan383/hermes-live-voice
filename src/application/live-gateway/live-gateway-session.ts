@@ -229,7 +229,8 @@ export class LiveGatewaySession {
           this.deps.config.tasks.trustDeclaredReadOnly === true,
           {
             bound: this.conversation.mode !== "unbound",
-            voiceInputPause: this.protocolVersion >= 6,
+            // hermes-live: pause_voice_input removed (local 1.7B voice model fired it and silently muted the mic)
+            voiceInputPause: false,
           },
           this.deps.config.realtime.provider === "local",
         ),
@@ -699,7 +700,9 @@ export class LiveGatewaySession {
     if (this.protocolVersion >= 4 && this.conversation.mode !== "unbound" && this.deps.hermes.chatSession) {
       tools.unshift("continue_hermes_conversation");
     }
-    if (this.protocolVersion >= 6) tools.push("pause_voice_input");
+    // hermes-live: pause_voice_input is not offered to the local voice model
+    // (it fired the tool on ambiguous user speech and muted the microphone).
+    // if (this.protocolVersion >= 6) tools.push("pause_voice_input");
     return tools;
   }
 
@@ -904,18 +907,13 @@ export class LiveGatewaySession {
         return this.callHermesWebTools("/fetch", { url, charLimit });
       }
       case "pause_voice_input": {
-        if (this.protocolVersion < 6) {
-          return Promise.resolve({
-            ok: false,
-            error: "Voice-controlled microphone pause requires Hermes Live protocol v6.",
-          });
-        }
-        this.send({ type: "input.pause_requested", reason: "voice_command" });
+        // hermes-live: voice-controlled pause is never offered to the voice model
+        // (offeredTools no longer lists it: the local 1.7B model fired it on
+        // ambiguous speech and silently muted the microphone). Refuse a stray
+        // call instead of pausing the microphone.
         return Promise.resolve({
-          spoken_response: "Listening is paused. Use the microphone button when you want me back.",
-          ok: true,
-          listening: false,
-          message: "Microphone listening paused. The user can resume from the client microphone control.",
+          ok: false,
+          error: "pause_voice_input is not available. The user pauses and resumes listening with the microphone button.",
         });
       }
       default:

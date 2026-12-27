@@ -108,43 +108,28 @@ describe("live gateway WebSocket", () => {
     ]);
   });
 
-  it("lets protocol v6 users pause microphone input by voice without stopping work", async () => {
+  it("never offers voice-controlled microphone pause and refuses a stray call", async () => {
     const provider = new RecordingLiveAdapter();
     const server = await startTestServer({ config: testConfig(), hermes: new HermesHarness(), provider });
-    const current = await readyClient(server.url, { protocolVersion: 6 });
+    for (const protocolVersion of [6, 5] as const) {
+      const client = await readyClient(server.url, { protocolVersion });
 
-    expect(provider.latest.params.systemInstruction).toContain("call pause_voice_input");
-    expect(provider.latest.params.availableTools).toContain("pause_voice_input");
-    provider.emit({
-      type: "tool_call",
-      call: { id: "pause_input_v6", name: "pause_voice_input", args: {} },
-    });
-
-    await expect(current.messages.wait("input.pause_requested")).resolves.toEqual({
-      type: "input.pause_requested",
-      reason: "voice_command",
-    });
-    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "pause_input_v6"))
-      .resolves.toMatchObject({
-        response: {
-          ok: true,
-          listening: false,
-          spoken_response: "Listening is paused. Use the microphone button when you want me back.",
-        },
+      expect(provider.latest.params.systemInstruction).not.toContain("pause_voice_input");
+      expect(provider.latest.params.availableTools).not.toContain("pause_voice_input");
+      const callId = `pause_input_v${protocolVersion}`;
+      provider.emit({
+        type: "tool_call",
+        call: { id: callId, name: "pause_voice_input", args: {} },
       });
-
-    const legacy = await readyClient(server.url, { protocolVersion: 5 });
-    expect(provider.latest.params.systemInstruction).not.toContain("call pause_voice_input");
-    expect(provider.latest.params.availableTools).not.toContain("pause_voice_input");
-    provider.emit({
-      type: "tool_call",
-      call: { id: "pause_input_v5", name: "pause_voice_input", args: {} },
-    });
-    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "pause_input_v5"))
-      .resolves.toMatchObject({
-        response: { ok: false, error: expect.stringContaining("protocol v6") },
-      });
-    await legacy.messages.expectNone("input.pause_requested", 40);
+      await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === callId))
+        .resolves.toMatchObject({
+          response: {
+            ok: false,
+            error: expect.stringContaining("microphone button"),
+          },
+        });
+      await client.messages.expectNone("input.pause_requested", 40);
+    }
   });
 
   it("resumes the writable Hermes conversation tip and keeps canonical chat in that session", async () => {

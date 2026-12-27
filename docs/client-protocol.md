@@ -318,13 +318,7 @@ Cancel the current provider response without touching tasks:
 
 OpenAI uses the optional truncation metadata to keep provider conversation history aligned with what the user actually heard. Local voice cancels through the upstream generation scope without truncation. Gemini handles speech interruption through live audio activity and does not expose an equivalent direct cancel event.
 
-When the user explicitly asks to pause or mute listening, a protocol v6 provider may call `pause_voice_input`. The gateway sends:
-
-```json
-{ "type": "input.pause_requested", "reason": "voice_command" }
-```
-
-Clients should stop microphone capture with `endTurn: false` and keep playback, the WebSocket, and all background tasks alive. Resume must stay a visible client action: a paused microphone cannot hear a voice command.
+Protocol v6 defined `pause_voice_input` for a provider to pause listening on the user's request. The gateway no longer offers that tool: the local voice model fired it on ambiguous speech and muted the microphone, so a stray call now returns `{ "ok": false, "error": "pause_voice_input is not available. The user pauses and resumes listening with the microphone button." }` and no `input.pause_requested` event. Clients still handle `input.pause_requested` (stop microphone capture with `endTurn: false`, keep playback, the WebSocket and background tasks alive); the microphone button is the only pause and resume control.
 
 Detach cleanly:
 

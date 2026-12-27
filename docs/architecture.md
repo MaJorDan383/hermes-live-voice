@@ -88,7 +88,8 @@ The realtime provider owns speech recognition/generation, conversational flow, a
 - `get_background_task`
 - `follow_up_background_task`
 - `stop_background_task`
-- `pause_voice_input` (client input control; never task cancellation)
+
+The gateway no longer offers `pause_voice_input` to the provider: the local voice model fired it on ambiguous speech and muted the microphone. Listening is paused and resumed only from the client microphone button.
 
 It never receives Hermes credentials, raw Hermes tools, upstream run ids, the local state file, or approval authority. A task receipt returns quickly, so the provider can continue talking while Hermes works.
 
