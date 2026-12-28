@@ -2,17 +2,16 @@ name: live-voice
 version: 2.0.0
 manifest_version: 2
 api_version: 1
-label: Hermes Live Voice
-description: "Continuous realtime voice for Hermes Agent. Talk while Hermes runs background tasks."
+label: Live Voice
+description: "Talk to Hermes while it works, with voice on your own hardware or with OpenAI or Gemini."
 author: Biel Carpi and Hermes Live contributors
 license: MIT
 homepage: https://github.com/bielcarpi/hermes-live-voice
 kind: standalone
+requires_hermes: ">=1.1.0"
 tags:
-  - realtime-voice
-  - voice-gateway
-  - hermes-desktop
-  - hermes-dashboard
+  - voice
+  - local-voice
   - background-tasks
   - self-hosted
 python_dependencies:
@@ -21,25 +20,8 @@ python_dependencies:
   - "websockets>=15,<16"
 optional_env:
   - name: HERMES_LIVE_URL
-    description: "Companion gateway HTTP origin override. Must not include credentials, path, query, or fragment."
+    description: "Address of the Live Voice gateway, when it is not http://127.0.0.1:8788. Written by hermes-live setup."
     secret: false
   - name: HERMES_LIVE_AUTH_TOKEN
-    description: "Bearer token for the companion gateway. Normal setup stores this in the managed config file."
+    description: "Token of a gateway that asks for one. Written by hermes-live setup."
     secret: true
-  - name: HERMES_LIVE_CONFIG_FILE
-    description: "Path to a managed Hermes Live config.env file. Usually omitted."
-    secret: false
-  - name: HERMES_HOME
-    description: "Hermes home directory used to locate the managed Hermes Live config file."
-    secret: false
-provides_tools:
-  - hermes_live_status
-provides_commands:
-  - hermes-live
-entrypoint: __init__.py
-metadata:
-  gateway_default_url: http://127.0.0.1:8788
-  websocket_path: /v1/live
-  capabilities_path: /v1/capabilities
-  ready_path: /ready
-  mode: gateway

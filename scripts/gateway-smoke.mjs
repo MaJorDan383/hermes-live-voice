@@ -14,8 +14,8 @@ const realProvider = liveProvider !== "mock";
 const prompt = liveProvider === "local"
   ? "Delegate in the background: gateway integration check."
   : realProvider
-  ? 'Use start_background_task now. Set its message exactly to "gateway integration check" and do not answer directly.'
-  : "hello from gateway smoke";
+  ? 'Start a background task: use start_background_task now and set its message exactly to "gateway integration check"; do not answer directly.'
+  : "Start a background task: gateway integration check";
 const expectedTaskInput = liveProvider === "local" ? prompt : realProvider ? "gateway integration check" : prompt;
 const expectedOutput = "gateway smoke ok";
 const runId = "run_gateway_smoke";

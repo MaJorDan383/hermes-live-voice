@@ -1,46 +1,37 @@
-# Hermes Live Voice Plugin
+# Live Voice
 
-This Hermes Agent plugin connects Hermes Desktop, the Webapp, and the older Dashboard to the companion Hermes Live Voice gateway.
+Talk to Hermes while it works. Press the ⚡ button in the composer and speak. Ask for something that takes a while and it runs in the background, so you can keep talking. You hear when it's done.
 
-The plugin provides:
-
-- A **Live Voice** button and task strip in the Desktop and Webapp composer (`desktop/plugin.js`, built from `clients/desktop/`).
-- The same controls above Dashboard Chat on Hermes releases that still ship it.
-- An authenticated same-origin WebSocket relay.
-- The `hermes_live_status` tool.
-- The `/hermes-live` and `/hermes-live ready` commands.
-
-The plugin does not run provider WebSockets, audio pipelines, or background-task supervision inside Hermes.
+Speech can run entirely on your own Mac, or go through OpenAI or Gemini.
 
 ## Install
 
-Install the complete product through npm:
+The plugin adds the button. The audio runs in a small gateway that you install with npm (Node.js 20.3 or newer):
 
 ```sh
 npm install --global hermes-live-voice
 hermes-live setup
 ```
 
-Then turn on **Live Voice** under **Hermes Market → Plugins** in Hermes Desktop or the Webapp.
-
-Use `--provider gemini` for Gemini Live. Use `--provider local` for managed local voice on Apple Silicon.
-
-The gateway and plugin share `$HERMES_HOME/hermes-live/config.env`. Use `hermes-live doctor` to diagnose the installation.
-
-A pinned plugin-only install is available for source review:
+Setup asks which voice to use, checks that everything works, and starts the gateway as a background service.
 
 ```sh
-hermes plugins install bielcarpi/hermes-live-voice/plugins/hermes-live --ref <40-character-commit-sha> --enable
+hermes-live setup --provider local    # speech on your Mac: Apple Silicon, 12 GB of memory
+hermes-live setup --provider openai   # needs an OpenAI API key
+hermes-live setup --provider gemini   # needs a Gemini API key
 ```
 
-This command does not install the gateway. A working voice installation still requires the npm setup path.
+Then turn on **Live Voice** under **Hermes Market → Plugins**, open a chat, and press ⚡.
 
-## Security Boundary
+If the button says something is missing, press it to see what, or run `hermes-live doctor`.
 
-- The browser never receives the Hermes API key or gateway bearer.
-- The plugin sends outbound requests only to the configured gateway origin.
-- The plugin rejects gateway URLs with credentials, paths, queries, or fragments.
-- The relay revalidates Hermes authentication (Desktop's native grant, the Webapp's socket ticket, or the Dashboard session) and the browser origin.
-- The status tool reports whether a token exists, but it never returns the token.
+## What it does on your computer
 
-See the main [Hermes Live Voice repository](https://github.com/bielcarpi/hermes-live-voice) for setup, architecture, and security documentation.
+- **Audio.** With local voice, audio stays on your Mac. With OpenAI or Gemini, your microphone is streamed to them while voice is on, along with what Hermes answers.
+- **Your chat.** Voice turns are saved in the Hermes chat you started them from. Background tasks are ordinary Hermes runs. A task that needs your approval is stopped, never approved for you.
+- **Services.** Setup installs one background service (launchd or systemd), and a second one for local voice. `hermes-live service uninstall` and `hermes-live local uninstall` remove them.
+- **Settings.** Setup turns on Hermes's local API server in `~/.hermes/.env` and keeps your voice provider's key in `~/.hermes/hermes-live/config.env`, readable only by you.
+- **Downloads.** Local voice downloads about 3 GB of models from Hugging Face the first time.
+- **Network.** The gateway listens on localhost. The plugin talks only to the gateway, through Hermes. There is no telemetry.
+
+Documentation, source, and issues: [github.com/bielcarpi/hermes-live-voice](https://github.com/bielcarpi/hermes-live-voice)

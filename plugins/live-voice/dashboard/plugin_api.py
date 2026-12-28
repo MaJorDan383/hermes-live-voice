@@ -17,7 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from agent.secret_scope import get_secret
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 
@@ -459,7 +459,7 @@ async def voice_model_get() -> dict[str, Any]:
 
 
 @router.post("/voice_model")
-async def voice_model_post(request: Request) -> dict[str, Any]:
+async def voice_model_post(request: Any) -> dict[str, Any]:
     """Set/reset the local Unsloth voice model for cloud-main voice sessions."""
     try:
         body = await request.json()
