@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { mkdtemp } from "node:fs/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -33,7 +33,9 @@ describe("Hermes API bootstrap", () => {
     expect(source).toContain("# user config\nOPENROUTER_API_KEY=existing\n");
     expect(source).toContain('API_SERVER_ENABLED="true"');
     expect(source).toContain(`API_SERVER_KEY="${apiKey}"`);
-    expect((await lstat(result.path)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await lstat(result.path)).mode & 0o777).toBe(0o600);
+    }
     expect(apiKey).toMatch(/^[a-f0-9]{64}$/u);
   });
 
@@ -82,10 +84,48 @@ describe("Hermes API bootstrap", () => {
       .rejects.toThrow(/between 16 and 4096 bytes/u);
   });
 
+  it("writes the gateway's address and token for the plugin only when it needs them", async () => {
+    const hermesHome = await temporaryDirectory();
+    const envPath = join(hermesHome, ".env");
+    await expect(ensurePluginEnvironment(hermesHome, { url: "http://127.0.0.1:8788" }))
+      .resolves.toMatchObject({ changed: false });
+    await expect(readFile(envPath)).rejects.toThrow(/ENOENT/u);
+    expect(await readPluginGatewayUrl(hermesHome)).toBe("http://127.0.0.1:8788");
+
+    await ensurePluginEnvironment(hermesHome, { url: "http://127.0.0.1:8789", authToken: "gateway-token" });
+    expect(await readFile(envPath, "utf8"))
+      .toBe('HERMES_LIVE_URL="http://127.0.0.1:8789"\nHERMES_LIVE_AUTH_TOKEN="gateway-token"\n');
+    expect(await readPluginGatewayUrl(hermesHome)).toBe("http://127.0.0.1:8789");
+
+    // Back on the default port, the old address must not stay behind.
+    await ensurePluginEnvironment(hermesHome, { url: "http://127.0.0.1:8788" });
+    expect(await readPluginGatewayUrl(hermesHome)).toBe("http://127.0.0.1:8788");
+  });
+
+  it("keeps a gateway on another machine that the user configured", async () => {
+    const hermesHome = await temporaryDirectory();
+    const source = "export HERMES_LIVE_URL=https://voice.example.com/\nHERMES_LIVE_AUTH_TOKEN=remote\n";
+    await writeFile(join(hermesHome, ".env"), source, { mode: 0o600 });
+    await expect(ensurePluginEnvironment(hermesHome, { url: "http://127.0.0.1:8788", authToken: "local" }))
+      .resolves.toMatchObject({ changed: false });
+    expect(await readPluginGatewayUrl(hermesHome)).toBe("https://voice.example.com");
+  });
+
+  it.each([
+    ["HERMES_LIVE_URL=\nTELEGRAM_BOT_TOKEN=123:secret\n", "http://127.0.0.1:8788"],
+    ["HERMES_LIVE_URL=http://127.0.0.1:8790 # the second gateway\n", "http://127.0.0.1:8790"],
+    ["HERMES_LIVE_URL='http://127.0.0.1:8790/' # quoted\n", "http://127.0.0.1:8790/"],
+    ["# HERMES_LIVE_URL=http://127.0.0.1:8790\n", "http://127.0.0.1:8788"],
+  ])("reads the gateway's address from %j", async (source, expected) => {
+    const hermesHome = await temporaryDirectory();
+    await writeFile(join(hermesHome, ".env"), source, { mode: 0o600 });
+    expect(await readPluginGatewayUrl(hermesHome)).toBe(expected.replace(/\/$/u, ""));
+  });
+
   it("uses an explicit Hermes profile home", () => {
     expect(resolveHermesHome("/users/example", { HERMES_HOME: "/profiles/work" }))
-      .toBe("/profiles/work");
-    expect(resolveHermesHome("/users/example", {})).toBe("/users/example/.hermes");
+      .toBe(resolve("/profiles/work"));
+    expect(resolveHermesHome("/users/example", {})).toBe(resolve("/users/example/.hermes"));
   });
 
   it("writes the gateway's address and token for the plugin only when it needs them", async () => {

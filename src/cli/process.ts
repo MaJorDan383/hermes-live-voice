@@ -96,13 +96,34 @@ export async function findExecutable(
   const suffixes = process.platform === "win32"
     ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
     : [""];
+  const lowerName = name.toLowerCase();
+  const alreadyHasSuffix = process.platform === "win32"
+    && suffixes.some((suffix) => lowerName.endsWith(suffix.toLowerCase()));
+  const seen = new Set<string>();
+  const candidates: string[] = [];
   for (const directory of pathEntries) {
-    for (const suffix of suffixes) {
-      const candidate = join(directory, `${name}${suffix}`);
-      if (await isExecutable(candidate)) return candidate;
+    const perDirectory = alreadyHasSuffix
+      ? [join(directory, name)]
+      : suffixes.map((suffix) => join(directory, `${name}${suffix}`));
+    for (const candidate of perDirectory) {
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        candidates.push(candidate);
+      }
     }
   }
-  return undefined;
+  const found = new Array<string | undefined>(candidates.length);
+  let next = 0;
+  // Probing every PATH entry one by one is slow on Windows (the PATHEXT
+  // expansion multiplies each entry); a small worker pool keeps lookups fast.
+  const workers = Array.from({ length: Math.min(8, candidates.length) }, async () => {
+    while (next < candidates.length) {
+      const index = next++;
+      found[index] = await isExecutable(candidates[index]) ? candidates[index] : undefined;
+    }
+  });
+  await Promise.all(workers);
+  return found.find((candidate) => candidate !== undefined);
 }
 
 async function isExecutable(path: string): Promise<boolean> {

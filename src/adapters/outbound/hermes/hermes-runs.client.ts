@@ -12,14 +12,16 @@ import type {
   HermesRunStatus,
   HermesRunUsage,
   HermesRunsPort,
+  HermesSessionChatOptions,
   HermesSessionChatResult,
-  HermesSessionHistory,
-  HermesSessionMessage,
   HermesSessionSummary,
   ListHermesSessionsOptions,
   StartRunParams,
   StartRunResult,
 } from "../../../application/live-gateway/ports/hermes-runs.port.js";
+import { HermesRequestError } from "../../../application/live-gateway/ports/hermes-runs.port.js";
+
+export { HermesRequestError };
 import { parseSseStream } from "./sse.js";
 
 export const MAX_HERMES_JSON_RESPONSE_BYTES = 1_000_000;
@@ -37,7 +39,6 @@ const MAX_HERMES_RETRY_AFTER_SECONDS = 86_400;
 const MAX_HERMES_RUN_METADATA_CHARS = 512;
 const MAX_HERMES_SESSION_TITLE_CHARS = 100;
 const MAX_HERMES_SESSION_TEXT_CHARS = 20_000;
-const MAX_HERMES_SESSION_MESSAGES = 10_000;
 const MAX_HERMES_PROVIDER_ID_CHARS = 80;
 const HERMES_RUN_STATUSES = new Set<HermesRunStatus>([
   "queued",
@@ -56,23 +57,6 @@ interface HermesModelSelection {
   provider?: string;
 }
 
-export class HermesRequestError extends Error {
-  override readonly name = "HermesRequestError";
-  readonly retryAfter?: string;
-  readonly errorCode?: string;
-
-  constructor(
-    readonly status: number,
-    readonly publicPath: string,
-    retryAfter?: string,
-    messagePrefix = "Hermes request failed",
-    errorCode?: string,
-  ) {
-    super(`${messagePrefix}: ${status} ${publicPath}`);
-    this.retryAfter = boundedRetryAfterValue(retryAfter);
-    this.errorCode = boundedHermesErrorCode(errorCode);
-  }
-}
 
 export class HermesClient implements HermesRunsPort {
   readonly baseUrl: string;
@@ -194,42 +178,22 @@ export class HermesClient implements HermesRunsPort {
     });
   }
 
-  async getSessionHistory(sessionId: string, signal?: AbortSignal): Promise<HermesSessionHistory> {
+  async getCurrentSessionId(sessionId: string, signal?: AbortSignal): Promise<string> {
     requireHermesSessionId(sessionId);
-    const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=1`, {
       method: "GET",
       ...signalInit(signal),
     });
-    if (
-      !isRecord(response)
-      || response.object !== "list"
-      || !isBoundedHermesIdentifier(response.session_id)
-      || !Array.isArray(response.data)
-    ) {
+    if (!isRecord(response) || !isBoundedHermesIdentifier(response.session_id)) {
       throw new Error("Hermes returned an invalid session history.");
     }
-    if (response.data.length > MAX_HERMES_SESSION_MESSAGES) {
-      throw new Error(`Hermes session history exceeds ${MAX_HERMES_SESSION_MESSAGES} messages.`);
-    }
-    return {
-      sessionId: response.session_id,
-      // Hermes also stores internal non-conversation rows (e.g. role
-      // "session_meta" added after an api_server chat turn); skip them so
-      // resuming a chat that has been used by a voice turn still works.
-      messages: response.data
-        .filter(
-          (value) =>
-            isRecord(value) &&
-            ["system", "user", "assistant", "tool"].includes(String(value.role)),
-        )
-        .map((value) => parseHermesSessionMessage(value)),
-    };
+    return response.session_id;
   }
 
   async chatSession(
     sessionId: string,
     message: string,
-    options: { signal?: AbortSignal; sessionKey?: string; instructions?: string } = {},
+    options: HermesSessionChatOptions = {},
   ): Promise<HermesSessionChatResult> {
     requireHermesSessionId(sessionId);
     const input = boundedSafeText(message, 100_000, "Hermes session message", true);
@@ -238,6 +202,7 @@ export class HermesClient implements HermesRunsPort {
     if (options.instructions !== undefined) {
       body.instructions = boundedSafeText(options.instructions, 100_000, "Hermes session instructions", true);
     }
+    if (options.onText) return await this.streamSessionChat(sessionId, body, options, options.onText);
     const requestInit = {
       method: "POST",
       body: JSON.stringify(body),
@@ -452,24 +417,117 @@ export class HermesClient implements HermesRunsPort {
     });
   }
 
+  private async streamSessionChat(
+    sessionId: string,
+    body: Record<string, unknown>,
+    options: HermesSessionChatOptions,
+    onText: (text: string) => void,
+  ): Promise<HermesSessionChatResult> {
+    const events = this.streamEvents(
+      `/api/sessions/${encodeURIComponent(sessionId)}/chat/stream`,
+      { method: "POST", body: JSON.stringify(body) },
+      options,
+      this.chatTimeoutMs,
+    );
+    let answer: HermesSessionChatResult | undefined;
+    let streamed = false;
+    let runId: string | undefined;
+    try {
+      for await (const event of events) {
+        if (typeof event.run_id === "string") runId = event.run_id;
+        switch (event.event) {
+          case "assistant.delta":
+            if (typeof event.delta !== "string" || !event.delta) break;
+            streamed = true;
+            onText(event.delta);
+            break;
+          case "assistant.commentary":
+            // What Hermes says before it uses a tool. The blank line keeps it
+            // apart from the answer that follows.
+            onText(event.already_streamed === true || typeof event.text !== "string"
+              ? "\n\n"
+              : `\n\n${event.text}\n\n`);
+            break;
+          case "approval.request":
+            // Nobody can approve a command by voice, and Hermes waits for an answer.
+            if (typeof event.run_id === "string") {
+              await this.submitApproval(event.run_id, "deny", {
+                resolveAll: true,
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.sessionKey ? { sessionKey: options.sessionKey } : {}),
+              });
+            }
+            break;
+          case "assistant.completed":
+            if (typeof event.content !== "string" || !isBoundedHermesIdentifier(event.session_id)) {
+              throw new Error("Hermes returned an invalid session chat completion.");
+            }
+            if (event.completed === false) throw new Error("Hermes could not finish this chat reply.");
+            answer = {
+              sessionId: event.session_id,
+              content: event.content.slice(0, MAX_HERMES_RUN_OUTPUT_CHARS),
+            };
+            // A chat that is open in another Hermes window sends no deltas.
+            if (!streamed) onText(answer.content);
+            break;
+          case "run.completed": {
+            const usage = safeParseHermesRunUsage(event.usage);
+            if (answer && usage) answer.usage = usage;
+            break;
+          }
+          case "run.failed":
+          case "run.cancelled":
+          case "error":
+            throw new Error("Hermes could not finish this chat reply.");
+        }
+      }
+    } catch (error) {
+      // The answer is complete by now. The events after it repeat the whole
+      // turn, tool output included, and can be too large to read.
+      if (!answer) {
+        // Hermes only notices a closed stream after a while, and until then the
+        // next question in this chat waits.
+        if (runId && options.signal?.aborted) {
+          void this.stopRun(runId, options.sessionKey ? { sessionKey: options.sessionKey } : {}).catch(() => undefined);
+        }
+        throw error;
+      }
+    }
+    if (!answer) throw new Error("Hermes ended the chat reply before it was complete.");
+    return answer;
+  }
+
   async *streamRunEvents(runId: string, options?: AbortSignal | HermesRequestOptions): AsyncGenerator<HermesRunEvent> {
     requireHermesRunId(runId);
-    const requestOptions = normalizeHermesRequestOptions(options);
-    const path = `/v1/runs/${encodeURIComponent(runId)}/events`;
-    const publicPath = "/v1/runs/{run_id}/events";
+    yield* this.streamEvents(
+      `/v1/runs/${encodeURIComponent(runId)}/events`,
+      { method: "GET" },
+      normalizeHermesRequestOptions(options),
+    );
+  }
+
+  /** The request timeout ends with the response headers, unless totalTimeoutMs covers the whole stream. */
+  private async *streamEvents(
+    path: string,
+    init: { method: string; body?: string },
+    options: HermesRequestOptions,
+    totalTimeoutMs?: number,
+  ): AsyncGenerator<HermesRunEvent> {
+    const publicPath = publicHermesRequestPath(path);
+    const timeoutMs = totalTimeoutMs ?? this.timeoutMs;
+    const timeoutMessage = `Hermes events request timed out after ${timeoutMs}ms: ${publicPath}`;
     const idleTimeoutMessage =
       `Hermes events stream was idle for ${this.streamIdleTimeoutMs}ms: ${publicPath}`;
-    const requestSignal = createRequestSignal(
-      requestOptions.signal,
-      this.timeoutMs,
-      `Hermes events request timed out after ${this.timeoutMs}ms: ${publicPath}`,
-    );
+    const requestSignal = createRequestSignal(options.signal, timeoutMs, timeoutMessage);
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
-        method: "GET",
+        ...init,
         redirect: "error",
-        headers: this.headers({ accept: "text/event-stream", ...this.sessionHeaders(requestOptions.sessionKey) }),
+        headers: this.headers({
+          accept: "text/event-stream",
+          ...this.sessionHeaders(options.sessionKey),
+        }),
         signal: requestSignal.signal,
       });
       if (!response.ok) {
@@ -485,16 +543,14 @@ export class HermesClient implements HermesRunsPort {
       if (!response.body) {
         throw new Error("Hermes events response did not include a body.");
       }
-      requestSignal.clearTimeout();
+      if (totalTimeoutMs === undefined) requestSignal.clearTimeout();
       yield* parseSseStream(response.body, {
         idleTimeoutMs: this.streamIdleTimeoutMs,
         idleTimeoutMessage,
         onIdle: () => requestSignal.abort(new Error(idleTimeoutMessage)),
       });
     } catch (error) {
-      throw requestSignal.timedOut()
-        ? new Error(`Hermes events request timed out after ${this.timeoutMs}ms: ${publicPath}`)
-        : error;
+      throw requestSignal.timedOut() ? new Error(timeoutMessage) : error;
     } finally {
       requestSignal.cleanup();
     }
@@ -762,21 +818,6 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
-
-function parseHermesSessionMessage(value: unknown): HermesSessionMessage {
-  if (!isRecord(value) || !["system", "user", "assistant", "tool"].includes(String(value.role))) {
-    throw new Error("Hermes returned an invalid session message.");
-  }
-  const content = value.content === null || value.content === undefined ? "" : value.content;
-  if (typeof content !== "string" || content.length > MAX_HERMES_SESSION_TEXT_CHARS * 10) {
-    throw new Error("Hermes returned an invalid session message content.");
-  }
-  return {
-    role: value.role as HermesSessionMessage["role"],
-    content,
-  };
-}
-
 function copyOptionalSessionText(
   source: Record<string, unknown>,
   target: HermesSessionSummary,
@@ -948,6 +989,7 @@ function publicHermesRequestPath(path: string): string {
   if (/^\/api\/sessions(?:\?.*)?$/u.test(path)) return "/api/sessions";
   if (/^\/api\/sessions\/[^/]+\/messages$/u.test(path)) return "/api/sessions/{session_id}/messages";
   if (/^\/api\/sessions\/[^/]+\/chat$/u.test(path)) return "/api/sessions/{session_id}/chat";
+  if (/^\/api\/sessions\/[^/]+\/chat\/stream$/u.test(path)) return "/api/sessions/{session_id}/chat/stream";
   if (/^\/api\/sessions\/[^/]+\/model$/u.test(path)) return "/api/sessions/{session_id}/model";
   if (/^\/api\/sessions\/[^/]+$/u.test(path)) return "/api/sessions/{session_id}";
   if (/^\/v1\/runs\/[^/]+\/events$/u.test(path)) return "/v1/runs/{run_id}/events";

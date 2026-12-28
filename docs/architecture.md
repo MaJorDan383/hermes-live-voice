@@ -1,65 +1,46 @@
 # Architecture
 
-Hermes Live Voice is a continuous voice gateway for Hermes Agent. The speech provider handles conversation and turn-taking. Hermes keeps its memory, tools, skills, MCP servers, and execution environment. The gateway owns authentication, persistent background-task supervision, and the protocol between them.
-
-It is an independent community integration, not a replacement for Hermes or an official NousResearch release.
-
-## System Shape
+Hermes Live Voice has two parts: a gateway that runs on your computer, and a plugin that puts the button in Hermes.
 
 ```txt
-Hermes Dashboard / browser / terminal / native client
-  -> authenticated Hermes Live protocol v6 WebSocket
-  -> LiveGatewaySession (conversation and client subscription)
-       -> Hugging Face local, Gemini Live, or OpenAI Realtime (speech and delegation decisions)
-       -> Hermes Sessions Chat (selected conversation memory and canonical turns)
-       -> TaskSupervisor (server-owned queue, persistence, reconciliation)
-            -> Hermes Agent API Server /v1/runs
-            -> private tasks-v1.json
+Hermes Desktop, Webapp or Dashboard
+  -> Live Voice plugin
+  -> gateway (Node.js, localhost)
+       -> voice provider: this Mac, OpenAI or Gemini
+       -> your Hermes chat: Sessions API
+       -> background tasks: Hermes Runs API
 ```
 
-The Dashboard path adds a same-origin relay:
+The gateway also accepts the terminal client and any app built with the [browser client](ui-integration.md).
 
-```txt
-Dashboard browser
-  -> Hermes-authenticated plugin WebSocket
-  -> Hermes Live plugin backend
-  -> gateway bearer applied server-side
-  -> Hermes Live gateway
-```
+## The plugin
 
-The browser never receives the installation-wide gateway bearer or Hermes API key.
+`plugins/live-voice` adds the ⚡ button and the task list to Hermes Desktop and the Webapp, and the same controls to the older Dashboard. Its backend passes the browser's WebSocket on to the gateway and adds the gateway's token on the server, so the browser never sees it. It adds no tools to the agent.
 
-## Responsibilities
+## The gateway
 
-### Clients
+**A voice session** (`src/application/live-gateway`) belongs to one client. It connects to the voice provider, keeps the conversation in the Hermes chat you started from, and tells you when a task finishes. Closing it ends the voice and nothing else.
 
-Voice clients capture microphone audio, send base64 PCM frames, play provider audio, render transcript and task state, and expose separate controls for speech interruption and exact task stop. The shared browser SDK supplies protocol validation, reconnect snapshots, task/notification caches, bounded buffering, a microphone worklet, and audio playback.
+**The task supervisor** (`src/application/task-supervisor`) belongs to the gateway. It starts Hermes runs, follows them, stops them, and keeps the list on disk. Tasks don't depend on any voice session. [Background tasks](background-tasks.md) has the details.
 
-The terminal uses the same persistent protocol but is text-control only. It supports the durable task inbox and exact stop without adding native audio dependencies.
+**The voice provider** (`src/adapters/outbound/realtime`) turns speech into requests. There are two kinds:
 
-### Hermes Plugin
+- OpenAI and Gemini hold the conversation themselves. They get seven tools: one to ask Hermes in your chat, five to start, list, read, follow up and stop background tasks, and one to pause the microphone.
+- Local voice has no language model. It turns your speech into text, recognizes requests like "run the tests in the background" or "stop that task", and sends everything else to Hermes. It reads the answer sentence by sentence while Hermes is still writing.
 
-The optional `hermes-live` plugin provides:
+No provider gets Hermes's own tools, your Hermes key, or a way to approve anything.
 
-- `hermes_live_status` and `/hermes-live` discovery;
-- the **Live Voice** button in Hermes Desktop, the Webapp, and older Dashboard Chat;
-- an authenticated same-origin HTTP/WebSocket relay;
-- packaged browser client, microphone worklet, and styles.
+## What it needs from Hermes
 
-The plugin stays small and Hermes-specific. The companion gateway remains a separate process.
+The gateway uses Hermes's API server and checks for these features when it starts: `run_submission`, `run_status`, `run_events_sse`, `run_stop`, `run_approval_response`, and the session chat endpoints.
 
-### Live Gateway Session
+The chat and the tasks are separate. Chat turns go one after another into the Hermes chat you have open. Each task is its own Hermes run in its own session, which is why it can keep going after voice ends.
 
-`LiveGatewaySession` owns one client/provider conversation:
+## Whose tasks are whose
 
-- protocol negotiation, client authentication, and browser origin checks;
-- creation or resumption of one persisted Hermes conversation;
-- realtime provider connection and interruption state;
-- canonical Hermes chat turns, five narrow background-task tools, and explicit voice-input pause;
-- subscription to the owner's durable task stream;
-- safe completion announcements while the conversation is idle.
+The gateway builds one Hermes session key from three settings: `HERMES_LIVE_SESSION_PREFIX`, `HERMES_LIVE_PROFILE_ID` and `HERMES_LIVE_USER_LABEL`. Everyone who connects with the same settings shares one task list. A client can choose its own profile and label only if you set `HERMES_LIVE_TRUST_CLIENT_IDENTITY=true`.
 
-A session does not own task lifetime. Closing it detaches from tasks and closes only the realtime provider connection.
+## Code layout
 
 ### Task Supervisor
 

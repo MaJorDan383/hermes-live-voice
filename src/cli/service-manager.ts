@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix as pathPosix, resolve } from "node:path";
 import { managedConfigPath } from "./managed-config.js";
 import { packageRoot } from "./plugin-installer.js";
 import { runCommand, type CommandResult, type CommandRunner } from "./process.js";
@@ -138,7 +138,7 @@ export function launchdServiceDefinition(options: ServiceManagerOptions = {}): s
 }
 
 function renderLaunchdServiceDefinition(resolved: ResolvedServiceOptions): string {
-  const logsDirectory = join(resolved.home, ".hermes", "hermes-live", "logs");
+  const logsDirectory = targetJoin(resolved.home, ".hermes", "hermes-live", "logs");
   const environment = Object.entries(resolved.program.environment ?? {}).map(([key, value]) => `
     <key>${xmlEscape(key)}</key>
     <string>${xmlEscape(value)}</string>`).join("");
@@ -172,9 +172,9 @@ ${argumentsXml}
   <key>ThrottleInterval</key>
   <integer>${resolved.restartDelaySeconds}</integer>
   <key>StandardOutPath</key>
-  <string>${xmlEscape(join(logsDirectory, `${resolved.logStem}.log`))}</string>
+  <string>${xmlEscape(targetJoin(logsDirectory, `${resolved.logStem}.log`))}</string>
   <key>StandardErrorPath</key>
-  <string>${xmlEscape(join(logsDirectory, `${resolved.logStem}.error.log`))}</string>
+  <string>${xmlEscape(targetJoin(logsDirectory, `${resolved.logStem}.error.log`))}</string>
 </dict>
 </plist>
 `;
@@ -207,23 +207,43 @@ WantedBy=default.target
 `;
 }
 
+// launchd and systemd only run on POSIX systems, so their unit files must carry
+// POSIX paths even when the CLI is exercised from Windows (tests, cross-checks).
+// Inputs that are already Windows paths stay native so real Windows temp dirs work.
+const WINDOWS_ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\)/u;
+
+function targetResolve(value: string): string {
+  return WINDOWS_ABSOLUTE_PATH.test(value) ? resolve(value) : pathPosix.resolve(value);
+}
+
+function targetJoin(...parts: string[]): string {
+  return WINDOWS_ABSOLUTE_PATH.test(parts[0] ?? "") ? join(...parts) : pathPosix.join(...parts);
+}
+
 function resolveServiceOptions(options: ServiceManagerOptions = {}): ResolvedServiceOptions {
-  const home = resolve(options.home ?? homedir());
+  const home = targetResolve(options.home ?? homedir());
   const platform = resolveServicePlatform(options.platform);
   const kind = options.kind ?? "gateway";
   const label = kind === "gateway" ? SERVICE_LABEL : LOCAL_VOICE_SERVICE_LABEL;
   const configPath = managedConfigPath({ path: options.configPath, home });
+  // managedConfigPath uses the host separator; unit files for launchd/systemd
+  // need the POSIX path when the caller supplied a POSIX home.
+  const serviceConfigPath = options.configPath !== undefined
+    ? targetResolve(options.configPath)
+    : !WINDOWS_ABSOLUTE_PATH.test(home) && !process.env.HERMES_LIVE_CONFIG_FILE
+      ? pathPosix.join(home, ".hermes", "hermes-live", "config.env")
+      : configPath;
   const program = kind === "gateway"
     ? {
-        command: resolve(options.nodePath ?? process.execPath),
-        args: [resolve(options.cliPath ?? join(packageRoot(), "dist", "cli.js")), "serve"],
-        environment: { HERMES_LIVE_CONFIG_FILE: configPath },
+        command: targetResolve(options.nodePath ?? process.execPath),
+        args: [targetResolve(options.cliPath ?? join(packageRoot(), "dist", "cli.js")), "serve"],
+        environment: { HERMES_LIVE_CONFIG_FILE: serviceConfigPath },
       }
     : options.command ?? { command: "/usr/bin/false", args: [] };
   const definitionPath = platform === "launchd"
-    ? join(home, "Library", "LaunchAgents", `${label}.plist`)
+    ? targetJoin(home, "Library", "LaunchAgents", `${label}.plist`)
     : platform === "systemd"
-      ? join(home, ".config", "systemd", "user", `${label}.service`)
+      ? targetJoin(home, ".config", "systemd", "user", `${label}.service`)
       : undefined;
   const uid = options.uid ?? process.getuid?.();
   const resolvedOptions: ResolvedServiceOptions = {

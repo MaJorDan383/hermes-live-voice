@@ -21,7 +21,7 @@ import {
   type HermesLiveProtocolVersion,
 } from "../../domain/protocol/version.js";
 import type { TaskExecutionMode, TaskRecord } from "../../domain/tasks/index.js";
-import { HermesRequestError } from "../../adapters/outbound/hermes/hermes-runs.client.js";
+import { HermesRequestError } from "./ports/hermes-runs.port.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
 import type { HermesRunsPort, HermesSessionSummary } from "./ports/hermes-runs.port.js";
@@ -33,7 +33,7 @@ import {
   type LiveModelAdapter,
   type LiveModelSession,
 } from "./ports/realtime-model.port.js";
-import { buildSystemInstruction } from "./system-instruction.js";
+import { buildSystemInstruction, SPOKEN_ANSWER_INSTRUCTIONS } from "./system-instruction.js";
 import {
   isTaskNotificationState,
   projectSupersededTaskNotification,
@@ -90,6 +90,7 @@ interface ProviderToolCallRecord {
   fingerprint: string;
   state: "pending" | "done";
   cancelled: boolean;
+  abort: AbortController;
   responseDelivery: "not_started" | "sending" | "sent";
   response?: Record<string, unknown>;
   responseBytes?: number;
@@ -256,7 +257,7 @@ export class LiveGatewaySession {
           },
           onError: (error) => {
             if (!this.readySent) {
-              rejectOpen(new Error(publicRealtimeStartupError(error, this.deps.config.server.providerReadyTimeoutMs)));
+              rejectOpen(new Error(publicRealtimeStartupError(error)));
               return;
             }
             this.deps.logger.warn("realtime provider reported an error", {
@@ -409,13 +410,15 @@ export class LiveGatewaySession {
           sessionId: this.id,
           phase: startupPhase,
           ...startupFailureLogDetail(error),
+          // A provider error can carry a key in its URL. A Hermes one can't.
+          ...(startupPhase === "hermes" ? { reason: boundedText(errorToMessage(error), 300) } : {}),
         });
         this.fail(
           "session_start_failed",
           new Error(
             startupPhase === "hermes"
-              ? "Hermes Agent is not ready for background tasks. Check the authenticated /ready endpoint and gateway logs."
-              : publicRealtimeStartupError(error, this.deps.config.server.providerReadyTimeoutMs),
+              ? publicHermesStartupError(error)
+              : publicRealtimeStartupError(error),
           ),
           true,
           message.id,
@@ -660,8 +663,8 @@ export class LiveGatewaySession {
     const assertSessionsSupported = this.deps.hermes.assertSessionsSupported;
     const createSession = this.deps.hermes.createSession;
     const getSession = this.deps.hermes.getSession;
-    const getSessionHistory = this.deps.hermes.getSessionHistory;
-    if (!assertSessionsSupported || !createSession || !getSession || !getSessionHistory) {
+    const getCurrentSessionId = this.deps.hermes.getCurrentSessionId;
+    if (!assertSessionsSupported || !createSession || !getSession || !getCurrentSessionId) {
       throw new Error("Hermes session continuity is unavailable in this installation.");
     }
     await assertSessionsSupported.call(this.deps.hermes, this.abort.signal);
@@ -674,8 +677,8 @@ export class LiveGatewaySession {
       return publicConversation("new", session);
     }
 
-    const history = await getSessionHistory.call(this.deps.hermes, selection.sessionId!, this.abort.signal);
-    const session = await getSession.call(this.deps.hermes, history.sessionId, this.abort.signal);
+    const sessionId = await getCurrentSessionId.call(this.deps.hermes, selection.sessionId!, this.abort.signal);
+    const session = await getSession.call(this.deps.hermes, sessionId, this.abort.signal);
     return publicConversation("resume", session);
   }
 
@@ -706,7 +709,7 @@ export class LiveGatewaySession {
     return tools;
   }
 
-  private executeToolCall(call: LiveToolCall): Promise<Record<string, unknown>> {
+  private executeToolCall(call: LiveToolCall, cancelled: AbortSignal): Promise<Record<string, unknown>> {
     if (!this.ownerId || !this.sessionKey) throw new Error("session.start has not completed.");
     switch (call.name) {
       case "continue_hermes_conversation": {
@@ -729,11 +732,24 @@ export class LiveGatewaySession {
         if (!chatSession) {
           return Promise.resolve({ ok: false, error: "This Hermes installation cannot continue saved conversations." });
         }
+        const live = this.liveSession;
+        const speech = live?.speakToolText
+          ? {
+              // Hermes stops this turn when the voice model drops the call, so
+              // the next question does not wait behind an answer nobody hears.
+              signal: AbortSignal.any([this.abort.signal, cancelled]),
+              instructions: SPOKEN_ANSWER_INSTRUCTIONS,
+              onText: (text: string) => {
+                if (!cancelled.aborted && !this.closing) live.speakToolText!(call, text);
+              },
+            }
+          : { signal: this.abort.signal };
         return this.serializeConversationOperation(async () => {
           const sessionId = this.conversation.sessionId!;
+          speech.signal.throwIfAborted();
           try {
             const result = await chatSession.call(this.deps.hermes, sessionId, message, {
-              signal: this.abort.signal,
+              ...speech,
               sessionKey: this.sessionKey!,
             });
             this.conversation = {
@@ -1103,6 +1119,7 @@ export class LiveGatewaySession {
       fingerprint,
       state: "pending",
       cancelled: false,
+      abort: new AbortController(),
       responseDelivery: "not_started",
     };
     this.providerToolCalls.set(id, record);
@@ -1112,7 +1129,7 @@ export class LiveGatewaySession {
         if (record.cancelled) return;
         let response: Record<string, unknown>;
         try {
-          response = await this.executeToolCall(call);
+          response = await this.executeToolCall(call, record.abort.signal);
         } catch (error) {
           const publicMessage = error instanceof PublicTaskOperationError
             ? error.message
@@ -1166,6 +1183,7 @@ export class LiveGatewaySession {
         return;
       }
       record.cancelled = true;
+      record.abort.abort();
       if (record.responseBytes) {
         this.cachedProviderToolResponseBytes = Math.max(0, this.cachedProviderToolResponseBytes - record.responseBytes);
       }
@@ -1321,6 +1339,11 @@ export class LiveGatewaySession {
       // this event. Keep completion speech gated during the protocol gap before
       // the provider emits response.created.
       this.providerTurnResponseExpected = true;
+      return;
+    }
+    if (event.type === "input_speech_dismissed") {
+      this.providerTurnResponseExpected = false;
+      this.scheduleNotificationFlush();
       return;
     }
     if (event.status === "started") {
@@ -2075,7 +2098,14 @@ function publicHermesCapabilities(
   };
 }
 
-function publicRealtimeStartupError(error: unknown, readyTimeoutMs: number): string {
+function publicHermesStartupError(error: unknown): string {
+  const status = startupFailureLogDetail(error).hermesStatus;
+  if (status === 404) return "This chat is no longer in Hermes. Open another one and try again.";
+  if (status === 401 || status === 403) return "Hermes refused the gateway's key. Run `hermes-live setup` again.";
+  return "Voice can't start because Hermes didn't answer as expected. Check that Hermes is running, then run `hermes-live doctor`.";
+}
+
+function publicRealtimeStartupError(error: unknown): string {
   const message = errorToMessage(error);
   if (
     message.includes("Realtime provider did not") ||
@@ -2084,7 +2114,7 @@ function publicRealtimeStartupError(error: unknown, readyTimeoutMs: number): str
   ) {
     return boundedText(message, 500);
   }
-  return `Realtime provider session failed to start within ${readyTimeoutMs}ms. Check the gateway logs.`;
+  return "The voice service didn't start. Run `hermes-live doctor` to see why.";
 }
 
 function providerCloseLogDetail(value: unknown): Record<string, unknown> {

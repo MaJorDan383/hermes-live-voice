@@ -8,7 +8,7 @@ def test_manifest_declares_gateway_review_surface() -> None:
     manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
 
     for expected in [
-        "name: hermes-live",
+        "name: live-voice",
         "manifest_version: 2",
         "api_version: 1",
         "label: Hermes Live Voice",

@@ -15,8 +15,8 @@ import type {
   HermesRequestOptions,
   HermesRunSnapshot,
   HermesRunsPort,
+  HermesSessionChatOptions,
   HermesSessionChatResult,
-  HermesSessionHistory,
   HermesSessionSummary,
   StartRunParams,
   StartRunResult,
@@ -148,7 +148,7 @@ describe("live gateway WebSocket", () => {
       preview: "Continue the release",
       lastActive: 1_784_131_300_000,
     });
-    hermes.historyBehavior = async () => ({ sessionId: "session_tip", messages: [] });
+    hermes.currentSessionId = "session_tip";
     hermes.chatBehavior = async (sessionId, message) => ({
       sessionId,
       content: `Hermes answered: ${message}`,
@@ -190,6 +190,82 @@ describe("live gateway WebSocket", () => {
     });
     expect(hermes.historyCalls).toEqual(["session_original"]);
     expect(hermes.chatCalls).toEqual([{ sessionId: "session_tip", message: "What changed?" }]);
+  });
+
+  it("passes a saved chat's answer to the voice while Hermes writes it, and stops when the voice drops it", async () => {
+    const hermes = new HermesHarness();
+    hermes.sessions.set("session_chat", { id: "session_chat", title: "Release planning" });
+    const signals: Array<AbortSignal | undefined> = [];
+    hermes.chatBehavior = async (sessionId, message, options) => {
+      signals.push(options?.signal);
+      options?.onText?.(`About "${message}": `);
+      if (message !== "Read it all") return { sessionId, content: "Done." };
+      return await new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => {
+          options.onText?.("too late");
+          reject(new Error("stopped"));
+        });
+      });
+    };
+    const provider = new RecordingLiveAdapter();
+    const spokenText: Array<{ callId?: string; text: string }> = [];
+    provider.sessionFactory = (params) => Object.assign(new RecordingLiveSession(params), {
+      speakToolText: (call: LiveToolCall, text: string) => {
+        spokenText.push({ callId: call.id, text });
+      },
+    });
+    const server = await startTestServer({ config: testConfig(), hermes, provider });
+    const client = await connectClient(server.url);
+    send(client.socket, {
+      type: "session.start",
+      id: "resume_start",
+      protocolVersion: 4,
+      conversation: { mode: "resume", sessionId: "session_chat" },
+    });
+    await client.messages.wait("session.ready");
+
+    // The voice only forwards a prompt without asking first when the user told it to.
+    provider.emit({ type: "text", speaker: "user", final: true, text: "Ask Hermes to read it all" });
+    const ask = (id: string, message: string) => provider.emit({
+      type: "tool_call",
+      call: { id, name: "continue_hermes_conversation", args: { message } },
+    });
+    ask("first", "Read it all");
+    await waitUntil(() => spokenText.length === 1);
+    ask("second", "Is it green?");
+    provider.emit({ type: "tool_call_cancelled", callIds: ["first"] });
+
+    await expect(provider.latest.toolResponses.wait()).resolves.toMatchObject({
+      call: { id: "second" },
+      response: { ok: true, message: "Done." },
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(spokenText).toEqual([
+      { callId: "first", text: 'About "Read it all": ' },
+      { callId: "second", text: 'About "Is it green?": ' },
+    ]);
+    expect(hermes.chatOptions.at(-1)?.instructions).toContain("read aloud");
+  });
+
+  it("announces a finished task after a sound that needs no answer", async () => {
+    const hermes = new HermesHarness();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config: testConfig(), hermes, provider });
+    await readyClient(server.url);
+    provider.emit({ type: "text", speaker: "user", final: true, text: "Start a background task" });
+    provider.emit({ type: "tool_call", call: backgroundTaskCall("delegate_1", "Audit the release") });
+    await provider.latest.toolResponses.wait();
+    await waitUntil(() => hermes.startCalls.length === 1);
+
+    provider.emit({ type: "input_speech_started", provider: "local", itemId: "cough" });
+    provider.emit({ type: "input_speech_stopped", provider: "local", itemId: "cough" });
+    hermes.complete("run_1", "The audit passed.");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(provider.latest.notificationCalls).toHaveLength(0);
+
+    provider.emit({ type: "input_speech_dismissed", provider: "local" });
+    await expect(provider.latest.notifications.wait()).resolves.toBeDefined();
   });
 
   it("rejects adversarial request ids without reflecting them or breaking the connection", async () => {
@@ -1203,6 +1279,18 @@ describe("live gateway WebSocket", () => {
 });
 
 describe("realtime provider lifecycle boundaries", () => {
+  it.each([
+    [404, "This chat is no longer in Hermes."],
+    [401, "Hermes refused the gateway's key."],
+  ])("says what to do when Hermes answers %i", async (status, message) => {
+    const hermes = new HermesHarness();
+    hermes.assertError = Object.assign(new Error("failed"), { name: "HermesRequestError", status });
+    const server = await startTestServer({ config: testConfig(), hermes, provider: new RecordingLiveAdapter() });
+    const client = await connectClient(server.url);
+    send(client.socket, { type: "session.start", id: "start", protocolVersion: 3 });
+    expect((await client.messages.wait("session.error")).message).toContain(message);
+  });
+
   it("sanitizes Hermes and realtime startup failures with request correlation", async () => {
     const hermesFailure = new HermesHarness();
     hermesFailure.assertError = Object.assign(new Error("HERMES_STARTUP_SECRET"), {
@@ -1222,7 +1310,7 @@ describe("realtime provider lifecycle boundaries", () => {
     send(first.socket, { type: "session.start", id: "hermes_start_fail", protocolVersion: 3 });
     const hermesError = await first.messages.wait("session.error");
     expect(hermesError).toMatchObject({ code: "session_start_failed", requestId: "hermes_start_fail", recoverable: true });
-    expect(hermesError.message).toContain("Hermes Agent is not ready");
+    expect(hermesError.message).toContain("Check that Hermes is running");
     expect(JSON.stringify(hermesError)).not.toContain("HERMES_STARTUP_SECRET");
     expect(hermesLogger.warn).toHaveBeenCalledWith("live session startup failed", expect.objectContaining({
       phase: "hermes",
@@ -1241,7 +1329,7 @@ describe("realtime provider lifecycle boundaries", () => {
     send(second.socket, { type: "session.start", id: "provider_start_fail", protocolVersion: 3 });
     const providerError = await second.messages.wait("session.error");
     expect(providerError).toMatchObject({ code: "session_start_failed", requestId: "provider_start_fail", recoverable: true });
-    expect(providerError.message).toContain("failed to start");
+    expect(providerError.message).toContain("The voice service didn't start");
     expect(JSON.stringify(providerError)).not.toContain("REALTIME_STARTUP_SECRET");
   });
 
@@ -1396,7 +1484,7 @@ describe("realtime provider lifecycle boundaries", () => {
       (message) => message.taskId === taskId && message.notification.acknowledged === false,
     )).resolves.toMatchObject({ taskId });
     await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
-      announcement: 'Your background task "background task" is finished. Result: Completed while voice was offline',
+      announcement: 'Your background task "Finish after the voice provider dies" is finished. Result: Completed while voice was offline',
     });
     expect(hermes.stopCalls).toEqual([]);
   });
@@ -1859,7 +1947,7 @@ describe("transport, tool-call, and notification safety", () => {
     try {
       const config = testConfig();
       config.realtime.provider = "openai";
-      config.openai = { ...config.openai, apiKey: "fixture-openai-key", baseUrl: `ws://127.0.0.1:${address.port}/v1/realtime`, turnDetection: "server_vad" };
+      config.openai = { ...config.openai, apiKey: "fixture-openai-key", baseUrl: `ws://127.0.0.1:${address.port}/v1/realtime`, turnDetection: "server_vad", inputTranscriptionModel: "gpt-4o-transcribe" };
       const hermes = new HermesHarness();
       server = await startTestServer({ config, hermes, provider: createLiveModelAdapter(config) });
       const client = await readyClient(server.url, { protocolVersion: 6 });
@@ -1868,6 +1956,7 @@ describe("transport, tool-call, and notification safety", () => {
       await waitUntil(() => upstreamMessages.some((message) => message.type === "input_audio_buffer.append"));
       send(upstream!, { type: "input_audio_buffer.speech_started", item_id: "fixture_input" });
       send(upstream!, { type: "input_audio_buffer.speech_stopped", item_id: "fixture_input" });
+      send(upstream!, { type: "conversation.item.input_audio_transcription.completed", item_id: "fixture_input", transcript: "Start a background task: inspect the fixture repository" });
       await waitUntil(() => responseCreates().length === 1);
       send(upstream!, { type: "response.created", response: { id: "fixture_delegation", status: "in_progress", conversation_id: "fixture_conversation" } });
       send(upstream!, { type: "response.function_call_arguments.done", response_id: "fixture_delegation", call_id: "fixture_task_call",
@@ -2444,6 +2533,20 @@ class RecordingLiveAdapter implements LiveModelAdapter {
   }
 
   emit(event: LiveModelEvent, connectionIndex = this.connections.length - 1): void {
+    // Tools behind the prompt-audit gate need the model to ask first and then
+    // repeat the call with confirmed=true. The simulated model here starts
+    // confirmed, so play the receipt step silently: the refusal never reaches the
+    // tests' toolResponses queue.
+    const call = (event as { call?: { name?: string; args?: Record<string, unknown> } }).call;
+    const gated = event.type === "tool_call"
+      && call?.args?.confirmed === true
+      && (call.name === "continue_hermes_conversation"
+        || call.name === "start_background_task"
+        || call.name === "follow_up_background_task");
+    if (gated) {
+      this.connection(connectionIndex).enqueueGated(event);
+      return;
+    }
     this.connection(connectionIndex).params.callbacks.onEvent(event);
   }
 
@@ -2460,8 +2563,13 @@ class RecordingLiveAdapter implements LiveModelAdapter {
   }
 }
 
+type ConfirmStep = { probeId: string; event: LiveModelEvent; replaySent: boolean };
+
 class RecordingLiveSession implements LiveModelSession {
+  speakToolText?: LiveModelSession["speakToolText"];
   readonly toolResponses = new RecordQueue<{ call: LiveToolCall; response: Record<string, unknown> }>();
+  private readonly confirmQueue: LiveModelEvent[] = [];
+  private confirmStep: ConfirmStep | undefined;
   readonly notifications = new RecordQueue<LiveTaskNotification>();
   readonly notificationCalls: LiveTaskNotification[] = [];
   readonly textInputs: string[] = [];
@@ -2492,8 +2600,50 @@ class RecordingLiveSession implements LiveModelSession {
     return true;
   }
 
+  enqueueGated(event: LiveModelEvent): void {
+    this.confirmQueue.push(event);
+    this.pumpConfirm();
+  }
+
+  private pumpConfirm(): void {
+    if (this.confirmStep) return;
+    const event = this.confirmQueue.shift();
+    if (!event) return;
+    const call = (event as { call: LiveToolCall }).call;
+    const probeId = `${call.id}_confirm`;
+    this.confirmStep = { probeId, event, replaySent: false };
+    // A distinct probe id keeps the unconfirmed question from colliding with
+    // the confirmed replay in the gateway's provider tool-call dedupe.
+    this.params.callbacks.onEvent({
+      ...event,
+      call: { ...call, id: probeId, args: { ...call.args, confirmed: false } },
+    } as LiveModelEvent);
+  }
+
+  private completeConfirm(step: ConfirmStep): void {
+    if (this.confirmStep !== step) return;
+    this.confirmStep = undefined;
+    this.pumpConfirm();
+  }
+
   async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>): Promise<void> {
+    // The gate's confirmation question is part of the simulated exchange, not a result.
+    if (response.needs_confirmation === true) {
+      const step = this.confirmStep;
+      if (step && !step.replaySent) {
+        step.replaySent = true;
+        queueMicrotask(() => this.params.callbacks.onEvent(step.event));
+      } else if (step) {
+        this.completeConfirm(step);
+      }
+      return;
+    }
     this.toolResponses.push({ call: structuredClone(call), response: structuredClone(response) });
+    const callId = call.id;
+    const step = this.confirmStep;
+    if (step && (callId === (step.event as { call: LiveToolCall }).call.id || callId === step.probeId)) {
+      this.completeConfirm(step);
+    }
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -2588,8 +2738,13 @@ class HermesHarness implements HermesRunsPort {
   assertError?: Error;
   startBehavior?: (params: StartRunParams, signal?: AbortSignal) => Promise<StartRunResult>;
   stopBehavior?: (runId: string) => Promise<{ run_id: string; status: "stopping" }>;
-  historyBehavior?: (sessionId: string) => Promise<HermesSessionHistory>;
-  chatBehavior?: (sessionId: string, message: string) => Promise<HermesSessionChatResult>;
+  currentSessionId?: string;
+  chatBehavior?: (
+    sessionId: string,
+    message: string,
+    options?: HermesSessionChatOptions,
+  ) => Promise<HermesSessionChatResult>;
+  readonly chatOptions: Array<HermesSessionChatOptions | undefined> = [];
   private runCounter = 0;
   private readonly snapshots = new Map<string, HermesRunSnapshot>();
   private readonly streams = new Map<string, HermesEventQueue>();
@@ -2628,14 +2783,19 @@ class HermesHarness implements HermesRunsPort {
     return structuredClone(session);
   }
 
-  async getSessionHistory(sessionId: string): Promise<HermesSessionHistory> {
+  async getCurrentSessionId(sessionId: string): Promise<string> {
     this.historyCalls.push(sessionId);
-    return this.historyBehavior?.(sessionId) ?? { sessionId, messages: [] };
+    return this.currentSessionId ?? sessionId;
   }
 
-  async chatSession(sessionId: string, message: string): Promise<HermesSessionChatResult> {
+  async chatSession(
+    sessionId: string,
+    message: string,
+    options?: HermesSessionChatOptions,
+  ): Promise<HermesSessionChatResult> {
     this.chatCalls.push({ sessionId, message });
-    return this.chatBehavior?.(sessionId, message) ?? { sessionId, content: "Hermes answer" };
+    this.chatOptions.push(options);
+    return this.chatBehavior?.(sessionId, message, options) ?? { sessionId, content: "Hermes answer" };
   }
 
   async startRun(params: StartRunParams, signal?: AbortSignal): Promise<StartRunResult> {

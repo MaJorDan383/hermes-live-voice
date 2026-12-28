@@ -37,17 +37,6 @@ export interface HermesSessionSummary {
   parentSessionId?: string;
 }
 
-export interface HermesSessionMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string;
-}
-
-export interface HermesSessionHistory {
-  /** Hermes resolves compression lineage and returns the current writable tip. */
-  sessionId: string;
-  messages: HermesSessionMessage[];
-}
-
 export interface ListHermesSessionsOptions {
   limit?: number;
   offset?: number;
@@ -157,6 +146,14 @@ export interface ApprovalResult {
   resolved?: number;
 }
 
+export interface HermesSessionChatOptions {
+  signal?: AbortSignal;
+  sessionKey?: string;
+  instructions?: string;
+  /** Receives the answer while Hermes writes it. Aborting the signal then stops the turn in Hermes. */
+  onText?: (text: string) => void;
+}
+
 export interface HermesRunsPort {
   readonly baseUrl?: string;
 
@@ -167,11 +164,12 @@ export interface HermesRunsPort {
   listSessions?(options?: ListHermesSessionsOptions): Promise<HermesSessionSummary[]>;
   createSession?(options?: CreateHermesSessionOptions): Promise<HermesSessionSummary>;
   getSession?(sessionId: string, signal?: AbortSignal): Promise<HermesSessionSummary>;
-  getSessionHistory?(sessionId: string, signal?: AbortSignal): Promise<HermesSessionHistory>;
+  /** Hermes moves a long chat to a new session when it compacts it. This returns the one to write to. */
+  getCurrentSessionId?(sessionId: string, signal?: AbortSignal): Promise<string>;
   chatSession?(
     sessionId: string,
     message: string,
-    options?: { signal?: AbortSignal; sessionKey?: string; instructions?: string },
+    options?: HermesSessionChatOptions,
   ): Promise<HermesSessionChatResult>;
   /** Keeps a task's worker session out of Hermes chat lists. Best effort: older Hermes may refuse. */
   hideSession?(sessionId: string, signal?: AbortSignal): Promise<void>;
@@ -186,4 +184,39 @@ export interface HermesRunsPort {
     options?: { approvalId?: string; resolveAll?: boolean; signal?: AbortSignal; sessionKey?: string },
   ): Promise<ApprovalResult>;
   streamRunEvents(runId: string, options?: AbortSignal | HermesRequestOptions): AsyncGenerator<HermesRunEvent>;
+}
+
+/** Raised for a non-2xx Hermes HTTP response; lives in the port so the
+ * application layer can classify it without importing an adapter. */
+export class HermesRequestError extends Error {
+  override readonly name = "HermesRequestError";
+  readonly retryAfter?: string;
+  readonly errorCode?: string;
+
+  constructor(
+    readonly status: number,
+    readonly publicPath: string,
+    retryAfter?: string,
+    messagePrefix = "Hermes request failed",
+    errorCode?: string,
+  ) {
+    super(`${messagePrefix}: ${status} ${publicPath}`);
+    const normalized = retryAfter?.trim();
+    this.retryAfter = normalized === undefined
+      || normalized.length === 0
+      || normalized.length > 128
+      || /[\u0000-\u001f\u007f]/u.test(normalized)
+      ? undefined
+      : /^\d{1,10}$/u.test(normalized)
+        ? Number.isSafeInteger(Number(normalized)) && Number(normalized) <= 86_400
+          ? String(Number(normalized))
+          : undefined
+        : /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/u.test(normalized)
+          && Number.isFinite(Date.parse(normalized))
+          ? normalized
+          : undefined;
+    this.errorCode = typeof errorCode === "string" && /^[a-z][a-z0-9_.-]{0,127}$/u.test(errorCode)
+      ? errorCode
+      : undefined;
+  }
 }
