@@ -35,6 +35,7 @@ is already installed for Smart Turn).
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -99,14 +100,36 @@ class SavaTurnAnalyzer:
         self._sava = sava
 
         started = time.perf_counter()
-        # inworld.sava.load fetches the 51 MB bf16 weights from HF hub on first use;
-        # subsequent loads hit the HF cache (~300 ms).
-        self.model = sava.load(model_path or MODEL_REPO_ID)
+        # Run on the GPU when torch exposes one: the 25.5M-param model re-runs
+        # the whole 8 s window per predict, 0.4-0.8 s on CPU float32 but ~40 ms
+        # on CUDA with the same fp32 numerics.  HERMES_SAVA_DEVICE ("cuda:0",
+        # "cpu") pins it; CPU remains the fallback if CUDA fails.
+        device = os.environ.get("HERMES_SAVA_DEVICE", "").strip().lower()
+        if not device:
+            try:
+                import torch
+
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            except Exception:  # no torch, stay on CPU
+                device = "cpu"
+        source = model_path or MODEL_REPO_ID
+        try:
+            # inworld.sava.load fetches the 51 MB bf16 weights from HF hub on
+            # first use; subsequent loads hit the HF cache (~300 ms).
+            self.model = sava.load(source, device=device)
+        except Exception as exc:  # GPU OOM / driver problem: CPU works
+            if device == "cpu":
+                raise
+            logger.warning("SAVA on %s failed (%s); falling back to CPU", device, exc)
+            source = model_path or MODEL_REPO_ID
+            self.model = sava.load(source, device="cpu")
+            device = "cpu"
         load_s = time.perf_counter() - started
         self._lookahead = int(getattr(self.model, "lookahead_frames", 3))
         logger.info(
-            "Loaded SAVA turn model from %s (lookahead=%d frames, load=%.1fs, threshold=%.2f)",
-            model_path or MODEL_REPO_ID,
+            "Loaded SAVA turn model from %s on %s (lookahead=%d frames, load=%.1fs, threshold=%.2f)",
+            source,
+            device,
             self._lookahead,
             load_s,
             threshold,

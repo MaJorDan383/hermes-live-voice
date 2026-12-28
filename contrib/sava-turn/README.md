@@ -38,6 +38,12 @@ uv pip install --python <local-voice-venv>/Scripts/python.exe inworld-sava
 Weights (51 MB bf16) are fetched once from HuggingFace Hub (`inworld/sava`) and cached under
 `~/.cache/huggingface/hub`; subsequent loads hit the cache.
 
+## Device
+
+`SavaTurnAnalyzer` loads SAVA on `cuda:0` when torch exposes a GPU (it re-runs the whole 8 s
+window on every predict: 0.4-0.8 s on CPU float32, ~40 ms on CUDA, same fp32 numerics). Set
+`HERMES_SAVA_DEVICE=cpu` to pin CPU; if the CUDA load fails it falls back to CPU and logs a warning.
+
 ## Verification on this host (2026-12-26)
 
 - `inworld-sava 1.0.0` installed into the bridge venv; `SavaTurnAnalyzer` loads the HF weights and
