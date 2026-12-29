@@ -3,9 +3,11 @@ import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 
-const [bin, workDir, expectedVersion] = process.argv.slice(2);
-if (!bin || !workDir || !expectedVersion) {
-  throw new Error("Usage: packed-activation-smoke.mjs <bin> <work-dir> <version>");
+// argv[2] is the installed CLI's JS entry; it is executed through the current
+// node so the smoke does not depend on spawning a platform bin shim.
+const [cliEntry, workDir, expectedVersion] = process.argv.slice(2);
+if (!cliEntry || !workDir || !expectedVersion) {
+  throw new Error("Usage: packed-activation-smoke.mjs <cli-entry> <work-dir> <version>");
 }
 
 const home = join(workDir, "activation-home");
@@ -48,6 +50,10 @@ const gatewayPort = await availablePort();
 
 const env = {
   HOME: home,
+  // resolveHermesHome() prefers HERMES_HOME over os.homedir(); on Windows
+  // homedir() ignores HOME, so pin the fake home explicitly (no-op on Linux,
+  // where it resolves to the same <home>/.hermes path).
+  HERMES_HOME: join(home, ".hermes"),
   PATH: `${dirname(process.execPath)}:${dirname(hermesCommand)}:${process.env.PATH ?? ""}`,
   HERMES_LIVE_PORT: String(gatewayPort),
 };
@@ -55,7 +61,7 @@ let gateway;
 let gatewayStdout = "";
 let gatewayStderr = "";
 try {
-  const setup = await run(bin, [
+  const setup = await run(process.execPath, [cliEntry,
     "setup",
     "--provider", "mock",
     "--hermes-url", `http://127.0.0.1:${address.port}`,
@@ -87,7 +93,7 @@ try {
   if (!pluginManifest.includes(`version: ${expectedVersion}`)) {
     throw new Error("Packed setup installed a plugin with the wrong version.");
   }
-  const upgrade = await run(bin, ["upgrade", "--no-service", "--json"], env);
+  const upgrade = await run(process.execPath, [cliEntry, "upgrade", "--no-service", "--json"], env);
   if (upgrade.code !== 0 || JSON.parse(upgrade.stdout).ok !== true) {
     throw new Error(`Packed upgrade reconciliation failed.\n${upgrade.stdout}\n${upgrade.stderr}`);
   }
@@ -95,7 +101,7 @@ try {
     throw new Error("Packed upgrade exposed the imported Hermes key.");
   }
 
-  gateway = spawn(bin, ["serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  gateway = spawn(process.execPath, [cliEntry, "serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
   gateway.stdout.on("data", (chunk) => { gatewayStdout += chunk; });
   gateway.stderr.on("data", (chunk) => { gatewayStderr += chunk; });
   const readyUrl = `http://127.0.0.1:${gatewayPort}/ready`;
@@ -104,7 +110,7 @@ try {
   } catch (error) {
     throw new Error(`${error.message}\nGateway stdout:\n${gatewayStdout}\nGateway stderr:\n${gatewayStderr}`);
   }
-  const doctor = await run(bin, [
+  const doctor = await run(process.execPath, [cliEntry,
     "doctor",
     "--json",
     "--plugins-dir", pluginsDir,
@@ -119,7 +125,7 @@ try {
     throw new Error("Packed doctor exposed the imported Hermes key.");
   }
   const diagnosticsPath = join(workDir, "packed-diagnostics.json");
-  const diagnostics = await run(bin, [
+  const diagnostics = await run(process.execPath, [cliEntry,
     "diagnostics",
     "--output", diagnosticsPath,
     "--plugins-dir", pluginsDir,

@@ -1,18 +1,30 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+// Run npm through the current Node executable and its bundled npm-cli.js;
+// spawning "npm.cmd" directly throws EINVAL on newer Node/Windows combos.
+const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+function runNpm(args, options = {}) {
+  if (existsSync(npmCli)) {
+    return spawnSync(process.execPath, [npmCli, ...args], { encoding: "utf8", ...options });
+  }
+  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", args, { encoding: "utf8", ...options });
+}
 
 export function checkZodConsumers({ tarball, workDir, cacheDir }) {
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   const compiler = resolve("node_modules/typescript/bin/tsc");
   const env = { ...process.env, npm_config_cache: cacheDir, NPM_CONFIG_CACHE: cacheDir };
   for (const [version, importPath] of [["3.25.76", "zod"], ["4.6.6", "zod/v3"]]) {
     const consumer = join(workDir, `zod-consumer-${version}`);
     mkdirSync(consumer, { recursive: true });
-    checked(npm, [
+    const installed = runNpm([
       "install", "--prefix", consumer, "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund",
       tarball, `zod@${version}`,
     ], { env });
+    if (installed.error || installed.status !== 0) {
+      throw new Error(`Zod consumer check failed: ${installed.error?.message ?? installed.status}\n${installed.stdout}\n${installed.stderr}`);
+    }
 
     const fixture = join(consumer, "consumer.mts");
     writeFileSync(fixture, `

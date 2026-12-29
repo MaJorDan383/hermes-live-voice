@@ -49,7 +49,9 @@ assert.throws(
   /multiple exact sections/,
 );
 
-const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+// Normalize CRLF -> LF so the \n-anchored patterns below match regardless of
+// the checkout's line endings (Windows checks workflows out as CRLF).
+const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 assert.match(
   releaseWorkflow,
   /else\n\s+verify_release_notes_prefix "\$release_json"\n\s+echo "Existing published release matches the verified artifacts\."/,
