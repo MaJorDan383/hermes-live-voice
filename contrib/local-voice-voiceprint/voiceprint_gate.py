@@ -221,7 +221,7 @@ def _user_root() -> Path:
             return Path(cand)
     env = os.environ.get("HERMES_AUDIOCPP_EXE")
     if env:
-        return Path(env).parent.parent  # <root>/.unsloth/audio.cpp/audiocpp_server.exe
+        return Path(env).parent.parent.parent  # <root>/.unsloth/audio.cpp/audiocpp_server.exe
     # last resort: strip the sandbox suffix (…/sandbox/<id> -> …) and check
     # the two ancestor levels for a profile with .unsloth
     home = Path.home()
