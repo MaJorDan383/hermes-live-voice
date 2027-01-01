@@ -25,6 +25,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -71,22 +72,56 @@ def _collapse(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def _is_public_address(value: str) -> bool:
+    """Return True only for globally routable IP addresses."""
+    try:
+        return ipaddress.ip_address(value).is_global
+    except ValueError:
+        return False
+
+
 def _safe_url(url: str) -> str | None:
+    """Reject non-public destinations, including hostnames resolving privately.
+
+    This is a DNS preflight. The downstream Hermes extractor must also enforce
+    public-address checks after DNS resolution and on every redirect to fully
+    prevent DNS-rebinding/redirect-based SSRF.
+    """
     url = (url or "").strip()
     if not url or len(url) > MAX_URL:
         return None
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
         return None
-    host = (parsed.hostname or "").strip().lower()
     if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
         return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+
     try:
-        addr = ipaddress.ip_address(host)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast:
-            return None
+        ipaddress.ip_address(host)
+        addresses = [host]
     except ValueError:
-        pass
+        try:
+            records = socket.getaddrinfo(
+                host, port or (443 if parsed.scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
+        except (OSError, UnicodeError):
+            return None
+        addresses = list({record[4][0] for record in records})
+        if not addresses:
+            return None
+
+    if not all(_is_public_address(address) for address in addresses):
+        return None
     return url
 
 
